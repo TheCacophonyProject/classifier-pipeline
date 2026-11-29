@@ -256,6 +256,11 @@ def get_data(source_file, excluded_tags, extra_args):
             for track in clip_meta.tracks
             if not filter_track(track, excluded_tags)
         ]
+        track_ids = extra_args.get("track_ids")
+        if track_ids is not None:
+            clip_meta.tracks = [
+                track for track in clip_meta.tracks if track.track_id in track_ids
+            ]
         for track in clip_meta.tracks:
             thermal_min = 0
             by_frame_number = {}
@@ -308,6 +313,8 @@ def get_data(source_file, excluded_tags, extra_args):
                     max_frames=extra_args.get("max_frames"),
                 )
             samples = track.samples
+            if len(samples) ==0:
+                logging.error(f"No samples for {source_file} rec {clip_meta.clip_id} track {track.track_id}")
 
             # normalize by maximum difference between background and tracked region
             # probably only need to use difference on the frames used for this record

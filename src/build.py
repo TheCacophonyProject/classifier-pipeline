@@ -107,8 +107,16 @@ def parse_args():
         action="store_true",
         help="Only write the test set records, keeping the existing train / validation records and meta",
     )
+    parser.add_argument(
+        "--track-ids",
+        help="Only write these tracks to the test records (requires --test-only). Either a "
+        "dump_record_ids.py text file (clip_id track_id label segments) or a json list of "
+        "{track_id, ...} such as test-tracks.json",
+    )
 
     args = parser.parse_args()
+    if args.track_ids is not None and not args.test_only:
+        parser.error("--track-ids only works with --test-only")
     if args.save_master_only is not None:
         args.save_master_only = Path(args.save_master_only)
     if args.date:
@@ -696,9 +704,57 @@ def get_mappings():
                     regroup[l] = split_path[-1]
     regroup["sambar deer"] = "deer"
     regroup["grey kangaroo"] = "kangaroo"
+    # label_paths now nests these under all.mammal.macropod, which would regroup
+    # them to "macropod"; keep the labels the existing models / records use
+    regroup["wallaby"] = "wallaby"
+    regroup["kangaroo"] = "kangaroo"
     regroup["brushtail possum"] = "possum"
 
     return regroup
+
+
+def load_track_ids(track_file):
+    """Track ids from a dump_record_ids.py text file or a json list of {track_id}"""
+    track_file = Path(track_file)
+    if track_file.suffix == ".json":
+        with track_file.open("r") as f:
+            return {int(t["track_id"]) for t in json.load(f)}
+    track_ids = set()
+    with track_file.open("r") as f:
+        for line in f:
+            parts = line.split()
+            # skip the header and blank lines
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            track_ids.add(int(parts[1]))
+    return track_ids
+
+
+def restrict_to_tracks(dataset, track_ids):
+    """Only keep the source files of dataset that have one of track_ids"""
+    found = {
+        s.track_id for s in dataset.samples_by_id.values() if s.track_id in track_ids
+    }
+    keep_files = {
+        s.source_file for s in dataset.samples_by_id.values() if s.track_id in track_ids
+    }
+    logging.info(
+        "Restricting %s to %s of %s tracks listed, from %s of %s recordings",
+        dataset.name,
+        len(found),
+        len(track_ids),
+        len(keep_files),
+        len(dataset.source_files),
+    )
+    missing = track_ids - found
+    if missing:
+        logging.warning(
+            "%s listed tracks are not in the %s set, e.g. %s",
+            len(missing),
+            dataset.name,
+            sorted(missing)[:10],
+        )
+    dataset.source_files = keep_files
 
 
 def dump_split_ids(datasets, seed=None, out_file="datasplit.json"):
@@ -946,6 +1002,13 @@ def main():
         logging.info("Using labels from %s", meta_filename)
         for dataset in datasets:
             dataset.labels = list(existing_meta["labels"])
+    track_ids = None
+    if args.track_ids is not None:
+        track_ids = load_track_ids(args.track_ids)
+        logging.info("Loaded %s track ids from %s", len(track_ids), args.track_ids)
+        for dataset in datasets:
+            if dataset.name == "test":
+                restrict_to_tracks(dataset, track_ids)
     if not args.save_master_only:
         print_counts(*datasets)
     print("split data")
@@ -1053,6 +1116,8 @@ def main():
         )
         # test set segments are chosen the same way as at inference
         extra_args["inference"] = dataset.name == "test"
+        # the writer reloads every track of a recording, so filter them there too
+        extra_args["track_ids"] = track_ids if dataset.name == "test" else None
         dataset_border_sum = create_tf_records(
             dataset,
             dir,
