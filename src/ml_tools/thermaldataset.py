@@ -733,6 +733,7 @@ def read_tfrecord(
         tfrecord_format["image/track_id"] = tf.io.FixedLenFeature((), tf.int64, -1)
         tfrecord_format["image/avg_mass"] = tf.io.FixedLenFeature((), tf.int64, 0)
         tfrecord_format["image/source_id"] = tf.io.FixedLenFeature([], tf.string)
+        tfrecord_format["image/clip_id"] = tf.io.FixedLenFeature((), tf.int64, -1)
 
     if include_features or only_features:
         tfrecord_format["image/features"] = tf.io.FixedLenSequenceFeature(
@@ -956,7 +957,9 @@ def read_tfrecord(
         max_disp = tf.maximum(
             tf.reduce_max(tf.norm(centres - centres[:1], axis=1)), 0.0
         )
-        label = (label, track_id, source_id, avg_mass, max_disp)
+        # source_id is a per segment sample id, clip_id is the recording
+        clip_id = example["image/clip_id"]
+        label = (label, track_id, source_id, avg_mass, max_disp, clip_id)
     if not include_features and not only_features:
         image_out = (
             {"input_image": rgb_image, "input_mask": mask} if multi_input else rgb_image
