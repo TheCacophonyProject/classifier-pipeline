@@ -34,7 +34,7 @@ class ClipTracker(ABC):
         self.cache_to_disk = cache_to_disk
         self.max_tracks = config.max_tracks
         # frame_padding < 3 causes problems when we get small areas...
-        self.frame_padding =  self.config.frame_padding
+        self.frame_padding = self.config.frame_padding
         # the dilation effectively also pads the frame so take it into consideration.
         # self.frame_padding = max(0, self.frame_padding - self.config.dilation_pixels)
         self.keep_frames = keep_frames
