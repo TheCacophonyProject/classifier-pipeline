@@ -105,11 +105,9 @@ def main(cmd_args=None):
         args = parser.parse_args()
     else:
         args = parser.parse_args(cmd_args)
-
+    init_logging(args.timestamps)
     config = Config.load_from_file(args.config_file)
     config.validate()
-    init_logging(args.timestamps)
-
     # parse command line arguments
     if args.preview_type:
         config.classify.preview = args.preview_type

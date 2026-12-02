@@ -23,6 +23,7 @@ from typing import Any
 from .defaultconfig import (
     DefaultConfig,
     deep_copy_map_if_key_not_exist,
+    non_default_values,
 )
 from .trackingmotionconfig import TrackingMotionConfig
 from track.track import RegionTracker
@@ -178,6 +179,10 @@ class TrackingConfig(DefaultConfig):
 
     def as_dict(self):
         return asdict(self)
+
+    def non_default_dict(self):
+        """Only the settings that differ from get_defaults"""
+        return non_default_values(self.as_dict(), self.get_defaults().as_dict())
 
     def rescale(self, scale):
         # adjust numbers if we rescale frame sizes

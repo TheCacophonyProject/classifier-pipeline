@@ -17,3 +17,4 @@ tracking:
     "max_blanks": 30
   filters:
     "min_duration_secs": 0.2
+  frame_padding: 0
