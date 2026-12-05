@@ -108,6 +108,11 @@ def parse_args():
         help="Only write the test set records, keeping the existing train / validation records and meta",
     )
     parser.add_argument(
+        "--skip-test",
+        action="store_true",
+        help="Dont write the test set records, keeping the existing test records and their meta",
+    )
+    parser.add_argument(
         "--track-ids",
         help="Only write these tracks to the test records (requires --test-only). Either a "
         "dump_record_ids.py text file (clip_id track_id label segments) or a json list of "
@@ -117,6 +122,8 @@ def parse_args():
     args = parser.parse_args()
     if args.track_ids is not None and not args.test_only:
         parser.error("--track-ids only works with --test-only")
+    if args.skip_test and args.test_only:
+        parser.error("--skip-test and --test-only cannot be used together")
     if args.save_master_only is not None:
         args.save_master_only = Path(args.save_master_only)
     if args.date:
@@ -922,6 +929,11 @@ def main():
 
     meta_filename = record_dir / "training-meta.json"
     existing_meta = None
+    existing_test_meta = None
+    if args.skip_test and meta_filename.exists():
+        # keep the test entries of the existing records we arent rewriting
+        with meta_filename.open("r") as f:
+            existing_test_meta = json.load(f)
     if args.test_only:
         if meta_filename.exists():
             with meta_filename.open("r") as f:
@@ -941,6 +953,15 @@ def main():
                 args.data_dir,
                 seed=args.seed,
                 load_only=["test"],
+            )
+        elif args.skip_test:
+            datasets = split_by_file(
+                master_dataset,
+                config,
+                args.split_file,
+                args.data_dir,
+                seed=args.seed,
+                load_only=["train", "validation"],
             )
         else:
             datasets = split_by_file(
@@ -1109,6 +1130,8 @@ def main():
     for dataset in datasets:
         if args.test_only and dataset.name != "test":
             continue
+        elif args.skip_test and dataset.name == "test":
+            continue
         dir = os.path.join(record_dir, dataset.name)
         # dont filter the test set,
         extra_args["filter_by_fp"] = (
@@ -1147,6 +1170,13 @@ def main():
             "dataset_backgrounds"
         ]["test"]
         meta_data = existing_meta
+    elif existing_test_meta is not None:
+        meta_data["counts"].pop("test", None)
+        if "test" in existing_test_meta.get("counts", {}):
+            meta_data["counts"]["test"] = existing_test_meta["counts"]["test"]
+        test_backgrounds = existing_test_meta.get("dataset_backgrounds", {}).get("test")
+        if test_backgrounds is not None:
+            meta_data["dataset_backgrounds"]["test"] = test_backgrounds
     # dont need dataset anymore just need some meta
 
     with open(meta_filename, "w") as f:
