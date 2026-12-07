@@ -309,6 +309,9 @@ class ClipTrackExtractor(ClipTracker):
                     mask_id = int(np.bincount(labels).argmax()) if mass > 0 else None
                     component_details.append([x, y, w, h, mass, mask_id])
                     # TODO keep confidence and class info
+            else:
+                component_details = component_details[1:]
+                centroids = centroids[1:]
         clip_frame = clip.add_frame(thermal, filtered, mask, ffc_affected)
         if not self.do_tracking:
             regions = self._track_regions(clip, clip_frame.frame_number)

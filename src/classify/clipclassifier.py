@@ -201,12 +201,16 @@ class ClipClassifier:
         )
         meta_data = None
         model = None
+        if self.config.tracking.model is not None and not track:
+            # yolo needs to retrack so the background can be inpainted etc
+            logging.info("Tracking model is set, so always tracking")
+            track = True
         if track:
             logging.info("Doing tracking")
             from track.trackextractor import extract_file
 
             # load first time only
-            if self.config.tracking.model is not None and track:
+            if self.config.tracking.model is not None:
                 if "tracking-model" in self.models:
                     model = self.models["tracking-model"]
                 else:
@@ -225,14 +229,7 @@ class ClipClassifier:
         elif ext == ".cptv":
             from track.cliptrackextractor import ClipTrackExtractor
 
-            if self.config.tracking.model is not None and track:
-                if "tracking-model" in self.models:
-                    model = self.models["tracking-model"]
-                else:
-                    from ml_tools.interpreter import Yolo
-
-                    model = Yolo(self.config.tracking.model)
-                    self.models["tracking-model"] = model
+            # never a tracking model here, track is always True when one is set
             track_extractor = ClipTrackExtractor(
                 self.config.tracking,
                 cache_to_disk,
@@ -359,17 +356,6 @@ class ClipClassifier:
                 clip, track, segment_frames=segment_frames, min_segments=1
             )
             if prediction is not None:
-                # for pred in prediction.predictions:
-                #     max_i = np.argmax(pred.prediction)
-                #     logging.info(
-                #         "%s - %s is predicted as %s: %s%% frames %s ( %s )",
-                #         pred.frames[0] / 9,
-                #         pred.frames[-1] / 9,
-                #         prediction.labels[max_i],
-                #         round(100 * pred.prediction[max_i]),
-                #         pred.frames,
-                #         len(pred.frames),
-                #     )
                 predictions.prediction_per_track[track.id] = prediction
                 description = prediction.description()
                 logging.info(
