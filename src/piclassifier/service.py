@@ -13,6 +13,15 @@ class ParseFileError(dbus.exceptions.DBusException):
     _dbus_error_name = DBUS_NAME + ".ParseFileError"
 
 
+def dbus_prediction(track_prediction):
+    # tag and confidence can be None if nothing has been confidently classified,
+    # dbus can't send None so fall back to empty values
+    tag, confidence, threshold = track_prediction.prediction_with_confidence()
+    if tag is None or confidence is None:
+        return "", 0, False
+    return tag, round(confidence * 100), confidence >= threshold
+
+
 class Service(dbus.service.Object):
     def __init__(
         self,
@@ -85,6 +94,8 @@ class Service(dbus.service.Object):
         out_signature="s",
     )
     def ParsingFile(self):
+        if self.is_parsing_file is None:
+            return ""
         parsing_file = self.is_parsing_file()
         return parsing_file if parsing_file is not None else ""
 
@@ -105,14 +116,6 @@ class Service(dbus.service.Object):
     )
     def IsReady(self):
         return self.is_ready()
-
-    @dbus.service.method(
-        DBUS_NAME,
-        out_signature="s",
-    )
-    def ParsingFile(self):
-        parsing_file = self.is_parsing_file()
-        return parsing_file if parsing_file is not None else ""
 
     @dbus.service.method(
         DBUS_NAME,
@@ -165,16 +168,20 @@ class Service(dbus.service.Object):
 
         return result
 
-    @dbus.service.method(DBUS_NAME, signature="a{ias}")
+    @dbus.service.method(DBUS_NAME, out_signature="y")
+    def Version(self):
+        return 1
+
+    @dbus.service.method(DBUS_NAME, out_signature="a{ias}")
     def ClassificationLabels(self):
         if not self.classifier_loaded:
             raise DBusException("Labels have not been initialized")
         # logging.info("Getting labels %s", self.labels)
-        if len(self.labels) == 0:
-            return dbus.Array([], signature="(ias)")
+        if not self.labels:
+            return {}
         return self.labels
 
-    @dbus.service.signal(DBUS_NAME, signature="iiaisiaiiibbisx")
+    @dbus.service.signal(DBUS_NAME, signature="iiaisiaiiibbisxb")
     def Tracking(
         self,
         clip_id,
@@ -190,6 +197,7 @@ class Service(dbus.service.Object):
         last_prediction_frame,
         model_id,
         track_start_time,
+        confident,
     ):
         pass
 
@@ -201,7 +209,9 @@ class Service(dbus.service.Object):
     def Recording(self, timestamp, is_recording):
         pass
 
-    @dbus.service.method(DBUS_NAME, in_signature="iiaisiaiiibbisx")
+    # this is used to receive information from post process and then pass it on as a signal to any other
+    # services listening
+    @dbus.service.method(DBUS_NAME, in_signature="iiaisiaiiibbisxb")
     def TrackReprocessed(
         self,
         clip_id,
@@ -217,6 +227,7 @@ class Service(dbus.service.Object):
         last_prediction_frame,
         model_id,
         clip_end_time,
+        confident,
     ):
         # just passing on the tracking info
         return self.TrackingReprocessed(
@@ -233,10 +244,11 @@ class Service(dbus.service.Object):
             last_prediction_frame,
             str(model_id),
             dbus.Int64(clip_end_time),
+            confident,
         )
         # pass
 
-    @dbus.service.signal(DBUS_NAME, signature="iiaisiaiiibbisx")
+    @dbus.service.signal(DBUS_NAME, signature="iiaisiaiiibbisxb")
     def TrackingReprocessed(
         self,
         clip_id,
@@ -252,6 +264,7 @@ class Service(dbus.service.Object):
         last_prediction_frame,
         model_id,
         clip_end_time,
+        confident,
     ):
         pass
 
@@ -300,6 +313,9 @@ class DbusService:
             target=self.run_server,
         )
         self.started = False
+        # set once the Service is exported on the bus, emitting signals before
+        # this raises AttributeError as dbus.service.Object isn't initialised
+        self.registered = False
         self.t.daemon = True
         self.t.start()
 
@@ -323,7 +339,12 @@ class DbusService:
 
     def quit(self):
         self.loop.quit()
+        self.registered = False
         self.service = None
+
+    @property
+    def ready(self):
+        return self.registered and self.service is not None
 
     def run_server(
         self,
@@ -331,9 +352,13 @@ class DbusService:
         from dbus.mainloop.glib import DBusGMainLoop
 
         try:
-            session_bus = dbus.SystemBus(mainloop=DBusGMainLoop())
+            # private so we always get a connection on our main loop, a shared
+            # SystemBus() created earlier (or inherited over fork) without one is
+            # returned as is and the mainloop arg is silently ignored
+            session_bus = dbus.SystemBus(mainloop=DBusGMainLoop(), private=True)
             name = dbus.service.BusName(DBUS_NAME, session_bus)
             self.service.start_service(session_bus)
+            self.registered = True
             self.started = True
             self.loop.run()
         except:
@@ -345,41 +370,43 @@ class DbusService:
         self,
         clip_id,
         track,
-        prediction,
-        region,
+        track_prediction,
         tracking,
-        last_prediction_frame,
-        labels,
         model_id,
         track_start_time,
     ):
+        region = track.bounds_history[-1]
         logging.debug(
             "Tracking?  %s region %s prediction %s track %s",
             tracking,
             region,
-            prediction,
+            None if track_prediction is None else track_prediction.description(),
             track.id,
         )
-        if self.service is None:
+        if not self.ready:
             return
-        if prediction is not None and last_prediction_frame is not None:
-            predictions = prediction.copy()
+        if (
+            track_prediction is not None
+            and track_prediction.last_frame_classified is not None
+        ):
+            predictions = track_prediction.get_normalized_score().copy()
+            tag, confidence, confident = dbus_prediction(track_prediction)
             predictions = np.uint8(np.round(predictions * 100))
-            best = np.argmax(predictions)
             self.service.Tracking(
                 clip_id,
                 track.id,
                 predictions,
-                labels[best],
-                predictions[best],
+                tag,
+                confidence,
                 region.to_ltrb(),
                 region.frame_number,
                 region.mass,
                 region.blank,
                 tracking,
-                last_prediction_frame,
+                track_prediction.last_frame_classified,
                 str(model_id),
                 int(track_start_time * 1000),  # convert to ms
+                confident,
             )
         else:
             self.service.Tracking(
@@ -394,17 +421,19 @@ class DbusService:
                 region.blank,
                 tracking,
                 0,
-                "0",
+                str(model_id),
                 int(track_start_time * 1000),  # convert to ms
+                False,
             )
 
     def track_filtered(self, clip_id, track_id):
-        if self.service is None:
+        if not self.ready:
             return
         self.service.TrackFiltered(clip_id, track_id)
 
     def recording(self, epoch_time, is_recording):
-        if self.service is None:
-            return
+        if not self.ready:
+            return False
         # convert to ms
         self.service.Recording(dbus.Int64(int(epoch_time * 1000)), is_recording)
+        return True

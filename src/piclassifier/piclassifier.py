@@ -135,6 +135,7 @@ class PiClassifier(Processor):
         super().__init__(thumbnail_dir, False or not self.classify)
         self.recorder = None
         self.snapshot_recorder = None
+        self.snapshot_pending = False
         self.processing_frame = False
         self._output_dir = thermal_config.recorder.output_dir
         self.classifier_initialised = False
@@ -156,10 +157,9 @@ class PiClassifier(Processor):
         self.fp_time = 0
         self.monitored_tracks = {}
         self.recording = False
-        self.tracking_events = thermal_config.base_motion.tracking_events
+        self.tracking_events = self.classify
         self.bluetooth_beacons = thermal_config.base_motion.bluetooth_beacons
         self.preview_frames = thermal_config.recorder.preview_secs * headers.fps
-        self.do_tracking = thermal_config.base_motion.do_tracking
         self.fps_timer = SlidingWindow((headers.fps * 3), np.float32)
         self.preview_type = preview_type
         self.max_keep_frames = None if preview_type else 0
@@ -174,7 +174,7 @@ class PiClassifier(Processor):
         self.max_keep_frames = 25
         self.max_pred_frames = None
 
-        if self.classify and self.do_tracking:
+        if self.classify:
             self.init_classifiers(config.classify.models, preview_type)
             self.update_service_labels()
 
@@ -364,7 +364,7 @@ class PiClassifier(Processor):
         logging.info("Running on Thermal")
         self.tracking_config = self.config.tracking
 
-        if self.do_tracking:
+        if self.classify:
             self.init_tracking()
         self.init_recorders()
         self.type = "thermal"
@@ -551,7 +551,7 @@ class PiClassifier(Processor):
 
         self.clip.update_background(self.motion_detector.background.copy())
         self.clip._background_calculated()
-        if self.do_tracking == False:
+        if not self.classify:
             return
         # no need to retrack all of preview
         background_frames = None
@@ -751,11 +751,8 @@ class PiClassifier(Processor):
                     self.service.tracking(
                         self.clip._id,
                         track,
-                        track_prediction.get_normalized_score(),
-                        track.bounds_history[-1],
+                        track_prediction,
                         False,
-                        track_prediction.last_frame_classified,
-                        self.predictions[model_id].labels,
                         model_id,
                         track.received_at,
                     )
@@ -1002,6 +999,8 @@ class PiClassifier(Processor):
             self.service.recording(time.time(), False)
         self.recorder.force_stop()
         if self.snapshot_recorder:
+            if self.snapshot_recorder.recording:
+                self.snapshot_pending = True
             self.snapshot_recorder.force_stop()
         if self.constant_recorder is not None:
             self.constant_recorder.force_stop()
@@ -1017,6 +1016,11 @@ class PiClassifier(Processor):
         pass
 
     def take_snapshot(self):
+        if self.snapshot_recorder is None:
+            logging.info("Snapshot recorder not ready, snapshot pending")
+            self.snapshot_pending = True
+            return False
+        self.snapshot_pending = False
         started = self.snapshot_recorder.start_recording(
             None,
             [],
@@ -1049,6 +1053,12 @@ class PiClassifier(Processor):
             self.startup_classifier()
         self.motion_detector.process_frame(lepton_frame)
         self.process_time += time.time() - start
+        if (
+            self.snapshot_pending
+            and self.snapshot_recorder is not None
+            and not self.snapshot_recorder.recording
+        ):
+            self.take_snapshot()
         if self.snapshot_recorder.recording:
             self.snapshot_recorder.process_frame(False, lepton_frame, received_at)
         if self.constant_recorder is not None and self.motion_detector.can_record():
@@ -1104,7 +1114,7 @@ class PiClassifier(Processor):
 
         if self.recorder.recording:
             t_start = time.time()
-            if self.do_tracking:
+            if self.classify:
                 new_tracks, _ = self.track_extractor.process_frame(
                     self.clip, lepton_frame
                 )
@@ -1165,30 +1175,17 @@ class PiClassifier(Processor):
                     monitored_tracks = list(self.monitored_tracks.values())
                     for monitored_track in monitored_tracks:
                         tracking = monitored_track in self.clip.active_tracks
-                        score = 0
-                        prediction = ""
-                        all_scores = None
                         model_id = None
                         track_prediction = None
-                        last_prediction = 0
                         if self.classify:
                             track_prediction, model_id = self.get_best_prediction(
                                 monitored_track.id
                             )
-                            all_scores = track_prediction.get_normalized_score()
-                            last_prediction = track_prediction.last_frame_classified
                         self.service.tracking(
                             self.clip._id,
                             monitored_track,
-                            all_scores,
-                            monitored_track.bounds_history[-1],
+                            track_prediction,
                             tracking,
-                            last_prediction,
-                            (
-                                []
-                                if model_id is None
-                                else self.predictions[model_id].labels
-                            ),
                             model_id,
                             monitored_track.received_at,
                         )

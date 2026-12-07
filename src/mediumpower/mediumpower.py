@@ -5,7 +5,7 @@ import os
 import time
 import logging
 import sys
-from multiprocessing import Queue, Process
+from multiprocessing import Queue, Process, Pipe
 import numpy as np
 from pathlib import Path
 from datetime import datetime
@@ -25,7 +25,6 @@ SOCKET_NAME = "/var/run/lepton-frames"
 start = time.time()
 
 
-WRITE_CPTV = True
 PROCESS_LOAD = True
 TEST = len(sys.argv) > 1
 MODEL_PATH = "/home/pi/tflite/converted_model.tflite"
@@ -86,13 +85,34 @@ def run_cmd(cmd):
 #     )
 #     main(thermal_config)
 
+restart_pending = False
+# config watcher, started by medium_power once it's idle waiting for a recording
+monitor_thread = None
+# current ThermalConfig, set in main after the processor is forked so the child
+# doesn't hold a reference, reloaded by watch_config
+config = None
+# postprocess process started by medium_power after a recording, global so the
+# handle isn't lost if medium_power raises and can be killed when main exits
+post_process = None
 
-def main(config=None):
+
+def main(initial_config):
     logging.info("Medium Power started")
-    global connected
-    frame_queue = Queue()
-    processor = get_processor(frame_queue)
-    processor.start()
+    global connected, config, post_process
+    # dbus ParseFile callback in the classifier process sends the file name here
+    parse_recv, parse_send = Pipe(duplex=False)
+    # frames are only queued for tracking/classifying when run_classifier is set,
+    # otherwise recordings are just written to disk
+    frame_queue = None
+    processor = None
+    if initial_config.base_motion.run_classifier:
+        frame_queue = Queue()
+
+        processor = get_processor(
+            frame_queue, parse_send, initial_config.base_motion.run_classifier
+        )
+        processor.start()
+    config = initial_config
 
     if TEST:
         print("Parsing test.cptv")
@@ -109,24 +129,31 @@ def main(config=None):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
     sock.bind(SOCKET_NAME)
-    sock.settimeout(3 * 60)  # 3 minutes
+    # short timeout so a parse file request is noticed while no camera is connected
+    sock.settimeout(10)
     sock.listen(1)
     global start
     keep_running = True
-    while keep_running:
+    parse_file = None
+    while keep_running and not parse_recv.poll() and not restart_pending:
         logging.info("waiting for a connection %s", time.time() - start)
         try:
             connection, client_address = sock.accept()
             connected = True
             logging.info("connection from %s", client_address)
             # log_event("camera-connected", {"type": "thermal"})
-            keep_running = medium_power(connection, frame_queue, processor, config)
+            keep_running = medium_power(
+                connection,
+                frame_queue,
+                parse_recv,
+            )
         except KeyboardInterrupt:
             logging.info("\nCtrl+C pressed. Exiting gracefully.")
             break
         except Exception as ex:
-            logging.error("Error with connection", exc_info=True)
-
+            logging.error("Socket connection timed out", exc_info=True)
+            if monitor_thread is None:
+                watch_config()
         finally:
             # Clean up the connection
             try:
@@ -135,8 +162,48 @@ def main(config=None):
                 pass
         connected = False
         start = time.time()
-    frame_queue.put(STOP_SIGNAL)
-    processor.join()
+    if processor is not None:
+        frame_queue.put(STOP_SIGNAL)
+        processor.join()
+    if post_process is not None and post_process.is_alive():
+        from piclassifier.utils import kill_process_with_timeout
+
+        kill_process_with_timeout(post_process)
+
+    if parse_recv.poll():
+        parse_file = parse_recv.recv()
+        logging.info("Exiting medium power to parse %s", parse_file)
+    return parse_file, restart_pending
+
+
+# only starting watching the config once we aren't busy and restart after current recording
+def watch_config():
+    # reload the config from disk as it may have changed while we were busy, then
+    # watch it for any further changes
+    global monitor_thread, config, restart_pending
+    from piclassifier.monitorconfig import monitor_file
+    from config.thermalconfig import ThermalConfig
+
+    new_config = ThermalConfig.load_from_file(config.config_file)
+    if (
+        not new_config.recorder.use_low_power_mode
+        or not new_config.recorder.instant_classify
+        or not new_config.recorder.rec_window.inside_window()
+        or new_config.base_motion.run_classifier != config.base_motion.run_classifier
+    ):
+        logging.info("Config changed, restarting")
+        restart_pending = True
+    config = new_config
+
+    logging.info("Monitoring config for changes %s", config.config_file)
+    # runs in this thread, so it can't race the post_process fork in medium_power
+    monitor_thread = monitor_file(file_changed, config.config_file)
+
+
+def file_changed(event):
+    logging.info("Received file changed event %s restarting", event)
+    global restart_pending
+    restart_pending = True
 
 
 def handle_headers(connection):
@@ -167,10 +234,10 @@ def handle_headers(connection):
     return HeaderInfo.parse_header(header_s), left_over
 
 
-def get_processor(process_queue):
+def get_processor(process_queue, parse_send, classify):
     p_processor = Process(
         target=run_classifier,
-        args=(process_queue,),
+        args=(process_queue, parse_send, classify),
     )
     return p_processor
 
@@ -178,8 +245,11 @@ def get_processor(process_queue):
 def ask_to_stay_on(duration=5):
     import dbus
 
+    # private so the shared SystemBus isn't created here without a main loop, as
+    # piclassify runs in this process after medium power and forks the dbus service
+    bus = None
     try:
-        bus = dbus.SystemBus()
+        bus = dbus.SystemBus(private=True)
         dbus_object = bus.get_object("org.cacophony.ATtiny", "/org/cacophony/ATtiny")
         dbus_object.StayOnForProcess("medium-power", duration)
         logging.info("Asked attiny to stay on for 5 minutes")
@@ -188,10 +258,14 @@ def ask_to_stay_on(duration=5):
 
         logging.error("Error asking to stay on ")
         # error is so verbose and will always happen on startup, exc_info=True)
+    finally:
+        if bus is not None:
+            bus.close()
     return False
 
 
-def medium_power(connection, frame_queue, processor, config):
+def medium_power(connection, frame_queue, parse_recv):
+    global post_process
     from cptv_rs_python_bindings import CptvStreamReader
     import zlib
     from cptv import Frame
@@ -203,12 +277,15 @@ def medium_power(connection, frame_queue, processor, config):
     logging.info("Medium Power =======")
     asked_to_stay_on = False
 
-    inital_header_length = (
-        8 + 4 + 4
-    )  # Timestamp, lepton serial and firmware in the first message
-    while True:
-        if config is not None and not config.recorder.rec_window.inside_window():
+    # process postprocessing runs under
+    # Timestamp, lepton serial, firmware and file start block in the first message
+    inital_header_length = 8 + 4 + 4 + 2
+    while not restart_pending:
+        if not config.recorder.rec_window.inside_window():
             logging.info("No longer inside recorder window, leaving medium power")
+            return False
+        if parse_recv.poll():
+            logging.info("Parse file requested, leaving medium power")
             return False
         # wait for start message
         if extra_b is None or len(extra_b) == 0:
@@ -216,6 +293,8 @@ def medium_power(connection, frame_queue, processor, config):
                 extra_b = connection.recv(headers.frame_size)
             except (socket.timeout, TimeoutError):
                 extra_b = None
+                if monitor_thread is None:
+                    watch_config()
                 continue
             except:
                 logging.error("Couldnt get start", exc_info=True)
@@ -232,16 +311,17 @@ def medium_power(connection, frame_queue, processor, config):
             if len(extra_b) == 0:
                 logging.info("Disconnected waiting for start")
                 # disconnected
-                return
+                return True
             extra_b = None
+            # maybe we are receiving non recording data
+            if monitor_thread is None:
+                watch_config()
             continue
 
         reader = CptvStreamReader()
-        decompressor = zlib.decompressobj(wbits=-zlib.MAX_WBITS)
-        recording = False
+        gz_stream = GzipStream()
         u8_data = None
         frame_i = 0
-        read_header = False
         data = b""
         finished = False
         min_value = None
@@ -254,7 +334,7 @@ def medium_power(connection, frame_queue, processor, config):
                 if len(byte_data) == 0:
                     # disconnected from socket
                     logging.info("Disconnected from socket")
-                    return
+                    return True
                 extra_b += byte_data
             except:
                 time.sleep(1)
@@ -262,108 +342,116 @@ def medium_power(connection, frame_queue, processor, config):
         timestamp = struct.unpack("<q", extra_b[:8])[0]
         lepton_serial = struct.unpack("<I", extra_b[8:12])[0]
         firmware = struct.unpack("<I", extra_b[12:16])[0]
+        file_start_block = struct.unpack("<H", extra_b[16:18])[0]
         headers.firmware = f"DOC-AI-v0.{firmware}"
         headers.serial = str(lepton_serial)
         logging.info(
-            "Timestamp received is %s serial %s firmware %s",
+            "Timestamp received is %s serial %s firmware %s file start block %s",
             timestamp,
             lepton_serial,
             firmware,
+            file_start_block,
         )
         formatted_time = datetime.fromtimestamp(timestamp / 1e6).strftime(
             "%Y%m%d-%H%M%S.%f"
         )
-        frame_queue.put(timestamp / 1e6)
 
-        extra_b = extra_b[8 + 4 + 4 :]
-        if WRITE_CPTV:
-            from mediumpower.cptvwriter import CPTVWriter
+        extra_b = extra_b[inital_header_length:]
+        from mediumpower.cptvwriter import CPTVWriter
 
-            # write header and cptv file seperately and then concat later
-            # this way can write header with total frames and min max value
-            writer = CPTVWriter(f"/var/spool/cptv/temp/{formatted_time}")
+        # write header and cptv file separately and then concat later
+        # this way can write header with total frames and min max value
+        writer = CPTVWriter(formatted_time, config.base_motion.postprocess)
+        if frame_queue is not None:
+            frame_queue.put((timestamp / 1e6, str(writer.filebase)))
+
         byte_data = b""
         if extra_b is not None:
             data = extra_b
-            if WRITE_CPTV:
-                writer.write(extra_b)
+            writer.write(extra_b)
         stream_i += 1
+        file_completed = False
+        received_clear = False
+        saved = False
+        reconnect = False
         while not finished:
+            if parse_recv.poll():
+                logging.info("Parse file requested, stopping current recording")
+                if frame_queue is not None:
+                    frame_queue.put(CLEAR_SIGNAL)
+                writer.combine_file(
+                    headers, config, timestamp, min_value, max_value, frame_i
+                )
+                # didn't get all of the recording, so the rp2040 must keep its copy
+                logging.debug("Sending FAI, stopped before the end of the recording")
+                send_nonblocking(connection, status_message(FAIL_MESSAGE, timestamp))
+                return False
             try:
                 byte_data = connection.recv(headers.frame_size)
                 if len(byte_data) == 0:
                     # disconnected from socket
-                    logging.info("Disconnected from socket")
-                    if recording:
-                        logging.error("Mid recording failed to receive more data")
-                        # Do we want to keep these files or delete them
-                        # i think for until tested thoroughly keep them as it will highlight any possible issues
-                        writer.combine_headers(
-                            headers, config, timestamp, min_value, max_value, frame_i
-                        )
-
-                    return True
-            except:
-                if recording:
-                    logging.error("Mid recording failed to receive more data")
-                    frame_queue.put(CLEAR_SIGNAL)
-                    # once tested this file could be deleted instead
-                    writer.combine_headers(
-                        headers, config, timestamp, min_value, max_value, frame_i
-                    )
+                    logging.error("Disconnected from socket mid recording")
+                    # Do we want to keep these files or delete them
+                    # i think for until tested thoroughly keep them as it will highlight any possible issues
+                    finished = True
+                    reconnect = True
                     break
-                time.sleep(1)
-                continue
+            except:
+                logging.error("Mid recording failed to receive more data")
+                logging.debug("Sending FAI, failed to receive the whole recording")
+                send_nonblocking(connection, status_message(FAIL_MESSAGE, timestamp))
+                # once tested this file could be deleted instead
+                finished = True
+                # drop the header and frame bytes left over from this recording
+                extra_b = None
+                break
 
             clear_index = byte_data.find(b"clear")
             if clear_index > -1:
-                byte_data = byte_data[:clear_index]
-
                 logging.info("Received clear finished file")
-                finished = True
-                frame_queue.put(CLEAR_SIGNAL)
-                if WRITE_CPTV:
-                    writer.write(byte_data)
-                    writer.combine_headers(
-                        headers, config, timestamp, min_value, max_value, frame_i
-                    )
-
                 # might have another start
                 extra_b = byte_data[clear_index + len("clear") :]
+                byte_data = byte_data[:clear_index]
+                # clear is sent after the loop once frames from this last chunk are queued
+                finished = True
+                received_clear = True
+                writer.write(byte_data)
             elif byte_data.find(b"abort") > -1:
                 logging.info("Received abort signal")
-                finished = True
-                frame_queue.put(CLEAR_SIGNAL)
-                if WRITE_CPTV:
-                    writer.remove()
+                # might have another start
+                extra_b = byte_data[byte_data.find(b"abort") + len("abort") :]
+                if frame_queue is not None:
+                    frame_queue.put(ABORT_SIGNAL)
+                writer.remove()
                 break
             else:
-                if WRITE_CPTV:
-                    writer.write(byte_data)
+                writer.write(byte_data)
                 logging.debug(
                     "Adding new data %s to old data %s", len(byte_data), len(data)
                 )
             data = data + byte_data
 
             if len(data) == 0:
-                time.sleep(1)
                 continue
 
             try:
                 logging.debug("Decompressing %s", len(data))
-                data, decompressed_chunk, read_header = decompress(
-                    decompressor, data, read_header
-                )
+                data, decompressed_chunk = gz_stream.decompress(data)
             except:
                 # if this happens log it and then get the file from rp2040
                 logging.error("Error decompressing ", exc_info=True)
+                logging.debug("Sending FAI, decompress failed at frame %s", frame_i)
+                send_nonblocking(connection, status_message(FAIL_MESSAGE, timestamp))
+                # classifier needs to end this clip before the next header arrives
+                if frame_queue is not None:
+                    frame_queue.put(ABORT_SIGNAL)
+                writer.remove()
                 return True
                 # time.sleep(1)
                 # continue
 
             if len(decompressed_chunk) == 0:
                 continue
-            recording = True
             if u8_data is None:
                 u8_data = np.frombuffer(decompressed_chunk, dtype=np.uint8)
             else:
@@ -389,28 +477,90 @@ def medium_power(connection, frame_queue, processor, config):
 
                     if min_value is None or frame_min < min_value:
                         min_value = frame_min
-                    if max_value is None or max_value > frame_max:
+                    if max_value is None or frame_max > max_value:
                         max_value = frame_max
 
-                    frame_queue.put((py_frame, time.time()))
+                    if frame_queue is not None:
+                        frame_queue.put((py_frame, time.time()))
                     frame_i += 1
+                    if frame_i % ACK_EVERY_FRAMES == 0:
+                        logging.debug("Sending ACK at frame %s", frame_i)
+                        send_nonblocking(connection, ACK_MESSAGE)
 
                 else:
+                    # parser returns None for both "need more data" and "corrupt data"
+                    # if we already hold more than the largest possible frame it is corrupt
+                    if len(u8_data) >= MAX_FRAME_BYTES:
+                        logging.error(
+                            "Failed to parse frame %s with %s bytes, max frame is %s",
+                            frame_i,
+                            len(u8_data),
+                            MAX_FRAME_BYTES,
+                        )
+                        logging.debug(
+                            "Sending FAI, frame parse failed at frame %s", frame_i
+                        )
+                        send_nonblocking(
+                            connection, status_message(FAIL_MESSAGE, timestamp)
+                        )
+                        if frame_queue is not None:
+                            frame_queue.put(ABORT_SIGNAL)
+                        writer.remove()
+                        return True
                     logging.debug(
                         "Have %s bytes but need more to decompress a frame",
                         len(u8_data),
                     )
                     break
+        if finished:
+            # only clear once every frame from the final chunk has been queued, otherwise
+            # the classifier takes those frames as the start of the next clip
+            if frame_queue is not None:
+                frame_queue.put(CLEAR_SIGNAL)
+            try:
+                saved = writer.combine_file(
+                    headers, config, timestamp, min_value, max_value, frame_i
+                )
+            except:
+                logging.error("Failed to save cptv file", exc_info=True)
+                saved = False
+            file_completed = True
+            # tc2-agent tells the rp2040 to erase its copy once we say we're done, so only say
+            # so if we got the whole recording and saved it. If we didn't get the whole
+            # recording, FAI has already been sent or the connection is gone.
+            if received_clear:
+                if saved:
+                    logging.info("Sending DON for %s", timestamp)
+                    send_nonblocking(
+                        connection, status_message(DONE_MESSAGE, timestamp)
+                    )
+                else:
+                    logging.info("Sending FAI for %s, failed to save it", timestamp)
+                    send_nonblocking(
+                        connection, status_message(FAIL_MESSAGE, timestamp)
+                    )
         logging.info(
             "Finished processing left over bytes are %s num frames %s",
             "None" if u8_data is None else len(u8_data),
             frame_i,
         )
+        if file_completed and config.base_motion.postprocess:
+            # run postprocessing
+            from piclassifier.extraservices import run_postprocess
+
+            if post_process is None or not post_process.is_alive():
+                logging.info("Starting post processing")
+                # dont parse existing files that dont have a txt, as the txt may still be writing
+                # this happens in a different process
+                post_process = run_postprocess(parse_incomplete=False)
+        if reconnect:
+            return True
         u8_data = None
         data = b""
         reader = None
         asked_to_stay_on = ask_to_stay_on()
-    return True
+    logging.info("Restart pending, leaving medium power")
+    return False
 
 
 def combine_file(header_file, frame_file, output_file):
@@ -440,46 +590,112 @@ def remove_file(file_name):
         logging.error("Failed to remove %s", file_name, exc_info=True)
 
 
-def decompress(decompressor, data, read_header=False):
+ACK_EVERY_FRAMES = 10
+ACK_MESSAGE = b"ACK"
+FAIL_MESSAGE = b"FAI"
+DONE_MESSAGE = b"DON"
 
-    fp = io.BytesIO(data)
-    if not read_header:
-        result = gzip._read_gzip_header(fp)
-        if result is None:
-            raise Exception("No gzip header found")
-            # logging.info("Couldn't read header")
-            # return data, b"", read_header
-        data = data[fp.tell() :]
-        read_header = True
+
+def status_message(message, timestamp):
+    """FAI and DON are followed by the recording's timestamp (i64 LE), from its first packet"""
+    return message + struct.pack("<q", timestamp)
+
+
+def send_nonblocking(connection, message):
+    """Send message without blocking the receive loop, returns True if fully sent"""
+    # with a timeout set python waits for the socket to be writable before sending,
+    # even with MSG_DONTWAIT, so make it non blocking for this send
+    timeout = connection.gettimeout()
     try:
-        decompressed = decompressor.decompress(data)
-    except:
-        logging.error("Error decompressing ", exc_info=True)
-        return data, b"", read_header
-    unused_data = decompressor.unused_data[8:].lstrip(b"\x00")
+        connection.settimeout(0)
+        sent = connection.send(message)
+        if sent != len(message):
+            logging.warning(
+                "Only sent %s of %s bytes of %s", sent, len(message), message
+            )
+            return False
+        logging.debug("Sent %s", message)
+        return True
+    except (BlockingIOError, InterruptedError):
+        logging.warning("Socket busy, couldn't send %s", message)
+    except OSError:
+        logging.error("Failed sending %s", message, exc_info=True)
+    finally:
+        try:
+            connection.settimeout(timeout)
+        except OSError:
+            pass
+    return False
 
-    # print("Tell is no0w ", fp.tell()," Unused data is " , len(decompressor.unused_data), " decompressed is ",len(decompressed))
-    if not decompressor.eof or len(decompressor.unused_data) < 8:
-        # print("Reach eof")
-        # 1/0
-        return unused_data, decompressed, read_header
-        raise EOFError(
-            "Compressed file ended before the end-of-stream " "marker was reached"
-        )
-    crc, length = struct.unpack("<II", decompressor.unused_data[:8])
 
-    if crc != zlib.crc32(decompressed):
-        # not check this proparly so will always error
-        # logging.error("CRC error")
-        return unused_data, decompressed, read_header
+class GzipStream:
+    """Decompresses a gzip stream as it arrives, checking the CRC and length in the
+    trailer using running values so the whole stream doesn't need to be kept"""
 
-        raise Exception("CRC check failed")
-    if length != (len(decompressed) & 0xFFFFFFFF):
-        raise Exception("Incorrect length of data produced")
-    return unused_data, decompressed, read_header
+    def __init__(self):
+        self.decompressor = zlib.decompressobj(wbits=-zlib.MAX_WBITS)
+        self.read_header = False
+        self.crc = 0
+        self.length = 0
+        self.done = False
+
+    def decompress(self, data):
+        """Returns (unused data to pass back in with the next bytes, decompressed bytes)"""
+        if self.done:
+            # trailer already verified, anything else is padding
+            return b"", b""
+        if not self.read_header:
+            if len(data) < 10:
+                # gzip header is at least 10 bytes, wait for more
+                return data, b""
+            fp = io.BytesIO(data)
+            try:
+                result = gzip._read_gzip_header(fp)
+            except EOFError:
+                # dont have the full gzip header yet, wait for more bytes
+                return data, b""
+            if result is None:
+                raise Exception("No gzip header found")
+            data = data[fp.tell() :]
+            self.read_header = True
+
+        if not self.decompressor.eof:
+            # let zlib errors raise, the data is corrupt and the caller aborts the recording
+            decompressed = self.decompressor.decompress(data)
+            self.crc = zlib.crc32(decompressed, self.crc)
+            self.length += len(decompressed)
+            if not self.decompressor.eof:
+                return b"", decompressed
+            trailer = self.decompressor.unused_data
+        else:
+            # deflate stream finished on an earlier call, data is the rest of the trailer
+            decompressed = b""
+            trailer = data
+
+        if len(trailer) < 8:
+            # wait for the rest of the trailer
+            return trailer, decompressed
+
+        crc, length = struct.unpack("<II", trailer[:8])
+        if crc != self.crc:
+            raise Exception(f"CRC check failed got {self.crc} expected {crc}")
+        if length != (self.length & 0xFFFFFFFF):
+            raise Exception(
+                f"Incorrect length of data produced got {self.length} expected {length}"
+            )
+        self.done = True
+        logging.debug("Gzip stream complete, crc and length ok")
+        return b"", decompressed
 
 
 CLEAR_SIGNAL = "clear"
+ABORT_SIGNAL = "abort"
+
+# largest frame tc2-firmware streaming_cptv.rs can write: 'F' + field count + 6 header
+# fields (35 bytes) + 4 byte initial pixel + 19199 pixels at 16 bit deltas
+MAX_FRAME_HEADER_BYTES = 35
+# plus 100 bytes leeway
+MAX_FRAME_BYTES = MAX_FRAME_HEADER_BYTES + 4 + (160 * 120 - 1) * 2 + 100
 
 STOP_SIGNAL = "stop"
 SKIP_SIGNAL = "skip"
@@ -548,7 +764,7 @@ def submit_prediction(clip, monitored_tracks, tracking_events):
     monitored_tracks.items() elsewhere, no locking needed."""
     track = best_track_to_classify(clip, monitored_tracks)
     if track is None:
-        logging.info("No active tracks %s", len(clip.active_tracks))
+        # logging.info("No active tracks to identify %s", len(clip.active_tracks))
         return
     if classifier is None:
         logging.info("Not classifying as couldn't load model")
@@ -570,9 +786,6 @@ def submit_prediction(clip, monitored_tracks, tracking_events):
             multi_label=classifier.params.multi_label,
         ),
     )
-    if track_pred.previous_prediction_was_short():
-        logging.info("Resetting as was short")
-        track_pred.reset()
 
     preprocessed_result = classifier.preprocess_track(
         clip,
@@ -616,6 +829,10 @@ def _predict_and_apply(
     try:
         last_region = track.bounds_history[-1]
         prediction = classifier.predict(preprocessed)
+        if track_pred.previous_prediction_was_short():
+            logging.info("Resetting %s as previous prediction was short", track)
+            track_pred.reset()
+
         track_pred.classified_frames(
             frames, prediction, mass, regions=track.bounds_history
         )
@@ -627,19 +844,19 @@ def _predict_and_apply(
             time.time() - start,
             len(track),
         )
-        predicted_as = classifier.labels[track_pred.best_label_index]
-        conf = track_pred.normalized_best_score()
-        now = datetime.now()
-        tracking_events.append(
-            (
-                track_pred.track_id,
-                predicted_as,
-                conf,
-                last_region,
-                track_pred.last_frame_classified,
-                now.strftime("%B %d, %Y %I:%M:%S %p"),
-            )
-        )
+        # predicted_as = classifier.labels[track_pred.best_label_index]
+        # conf = track_pred.normalized_best_score()
+        # now = datetime.now()
+        # tracking_events.append(
+        #     (
+        #         track_pred.track_id,
+        #         predicted_as,
+        #         conf,
+        #         last_region,
+        #         track_pred.last_frame_classified,
+        #         now.strftime("%B %d, %Y %I:%M:%S %p"),
+        #     )
+        # )
         if timestamp is not None:
             logging.info(
                 "Prediction behind by %s",
@@ -664,6 +881,8 @@ def load_model(over_network=False):
     try:
         print("Loading ", MODEL_PATH)
         classifier = LiteInterpreter(Path(MODEL_PATH), over_network, True)
+        classifier.id = 1
+
         # this way metadata is loaded
         # classifier.load_model()
         logging.info("Loaded tflite model in %.2fs", time.time() - load_start)
@@ -671,27 +890,55 @@ def load_model(over_network=False):
         logging.error("Could not load model", exc_info=True)
 
 
-def run_classifier(frame_queue):
+def make_parse_file_callback(parse_send):
+    # called from the dbus ParseFile thread in the classifier process, main process
+    # picks this up, shuts down medium power and returns the file
+    def parse_file(file, fps, seed):
+        logging.info("Parse file %s requested, leaving medium power", file)
+        parse_send.send(file)
 
-    global predicting_track_id
-    run_classifier_start = time.time()
-    if PROCESS_LOAD:
-        # this needs ot be killed
-        classifier_process = run_classifier_process()
-        load_model(over_network=True)
-    else:
-        load_model(over_network=False)
-    logging.info(
-        "Model load kicked off after %.2fs (THREAD_LOAD=%s)",
-        time.time() - run_classifier_start,
-        PROCESS_LOAD,
+    return parse_file
+
+
+def start_dbus_service(headers, parse_send):
+    from piclassifier.service import DbusService
+
+    # classifier is None when running with classify=False
+    labels = {classifier.id: classifier.labels} if classifier is not None else {}
+    return DbusService(
+        headers,
+        None,
+        labels,
+        None,
+        None,
+        make_parse_file_callback(parse_send),
+        lambda: None,
+        lambda: True,
+        classifier is not None,
     )
 
-    from piclassifier.motiondetector import RunningMean
-    from concurrent.futures import ThreadPoolExecutor
 
-    global classify_executor
-    classify_executor = ThreadPoolExecutor(max_workers=1)
+def run_classifier(frame_queue, parse_send, classify):
+
+    global predicting_track_id
+    classifier_process = None
+    run_classifier_start = time.time()
+
+    if classify:
+        if PROCESS_LOAD:
+            classifier_process = run_classifier_process()
+        load_model(over_network=PROCESS_LOAD)
+
+        logging.info(
+            "Model load kicked off after %.2fs (THREAD_LOAD=%s)",
+            time.time() - run_classifier_start,
+            PROCESS_LOAD,
+        )
+        from concurrent.futures import ThreadPoolExecutor
+
+        global classify_executor
+        classify_executor = ThreadPoolExecutor(max_workers=1)
+    from piclassifier.motiondetector import RunningMean
 
     headers = {}
     frame_i = 0
@@ -707,30 +954,20 @@ def run_classifier(frame_queue):
             running_mean = None
 
             if len(tracking_events) > 0:
-                from piclassifier.eventreporter import log_event
+                # from piclassifier.eventreporter import log_event
 
-                logging.info("Logging tracking events")
-                for tracking_event in tracking_events:
-                    (
-                        track_id,
-                        tag,
-                        conf,
-                        region,
-                        last_frame_classified,
-                        classified_at,
-                    ) = tracking_event
-                    region_list = [int(x) for x in region.to_ltrb()]
-                    log_event(
-                        "tracking",
-                        {
-                            "track_id": track_id,
-                            "tag": tag,
-                            "confidence": int(round(100 * conf)),
-                            "region": region_list,
-                            "last_frame_classified": last_frame_classified,
-                            "time": classified_at,
-                        },
-                    )
+                # logging.info("Logging tracking events")
+                # for tracking_event in tracking_events:
+                #     (
+                #         track_id,
+                #         tag,
+                #         conf,
+                #         region,
+                #         last_frame_classified,
+                #         classified_at,
+                #     ) = tracking_event
+                #     region_list = [int(x) for x in region.to_ltrb()]
+
                 tracking_events = []
             logging.info("Making a new clip")
             monitored_tracks = {}
@@ -748,21 +985,27 @@ def run_classifier(frame_queue):
                 time.time() - run_classifier_start,
             )
             rec_sent = False
+            first_message = True
+            filename = None
             while True:
                 try:
                     if not imported_requests:
-                        frame = frame_queue.get(timeout=0)
+                        message = frame_queue.get(timeout=0)
                     else:
-                        frame = frame_queue.get()
+                        message = frame_queue.get()
                 except:
                     # means when first predictions comes through this wont need to be imported which takes a second
                     import requests
 
                     imported_requests = True
+                    if dbus_service is None and (
+                        not classify or classifier is not None
+                    ):
+                        dbus_service = start_dbus_service(headers, parse_send)
                     continue
 
-                if isinstance(frame, str):
-                    if frame == CLEAR_SIGNAL:
+                if isinstance(message, str):
+                    if message in [CLEAR_SIGNAL, ABORT_SIGNAL]:
                         rec_sent = False
                         logging.info(
                             "PiClassifier received clear signal will start a new clip"
@@ -782,34 +1025,40 @@ def run_classifier(frame_queue):
                                     # guessing its finished now probably can be deleted need to check
                                     continue
                                 track = track[0]
+                                # TODO could show aborted here
                                 dbus_service.tracking(
                                     clip.id,
                                     track,
-                                    track_pred.get_normalized_score(),
-                                    track.bounds_history[-1],
+                                    track_pred,
                                     False,
-                                    track_pred.last_frame_classified,
-                                    classifier.labels,
                                     classifier.id,
+                                    track.received_at,
                                 )
-                            dbus_service.recording(False, time.time())
+                            dbus_service.recording(time.time(), False)
                         else:
                             logging.error(
                                 "Dbus service never got started and recording is now finished"
                             )
                         frame_i = 0
+
+                        if filename is not None and message == CLEAR_SIGNAL:
+                            save_metadata(
+                                filename, clip, timestamp, track_extractor.VERSION
+                            )
                         break
-                    elif frame == STOP_SIGNAL:
+                    elif message == STOP_SIGNAL:
                         logging.info("PiClassifier received stop signal")
                         if PROCESS_LOAD:
                             from piclassifier.utils import kill_process_with_timeout
 
                             kill_process_with_timeout(classifier_process)
                         return
-                elif isinstance(frame, float):
-                    timestamp = frame
+                elif first_message:
+                    # always first message of new clip
+                    timestamp, filename = message
+                    first_message = False
                 else:
-                    frame, time_sent = frame
+                    frame, time_sent = message
                     if running_mean is None:
                         running_mean = RunningMean([frame.pix], 45)
                     else:
@@ -831,32 +1080,21 @@ def run_classifier(frame_queue):
                         clip, frame
                     )
                     for t in new_tracks:
-                        t.received_at = time.time()
+                        t.received_at = time_sent
 
-                    if dbus_service is None and classifier is not None:
+                    if dbus_service is None and (
+                        not classify or classifier is not None
+                    ):
                         try:
-                            from piclassifier.service import DbusService
-
-                            dbus_service = DbusService(
-                                headers,
-                                None,
-                                classifier.labels,
-                                None,
-                                None,
-                                None,
-                                True,
-                                True,
-                            )
-                            dbus_service.recording(time.time(), True)
-                            rec_sent = True
+                            dbus_service = start_dbus_service(headers, parse_send)
+                            rec_sent = dbus_service.recording(time.time(), True)
                         except:
                             logging.error(
                                 "Couldnt load dbus will try again ", exc_info=True
                             )
                     elif not rec_sent:
                         try:
-                            dbus_service.recording(time.time(), True)
-                            rec_sent = True
+                            rec_sent = dbus_service.recording(time.time(), True)
                         except:
                             pass
                     frame_i += 1
@@ -898,27 +1136,44 @@ def run_classifier(frame_queue):
                             dbus_service.tracking(
                                 clip.id,
                                 track,
-                                track_pred.get_normalized_score(),
-                                track.bounds_history[-1],
+                                track_pred,
                                 tracking,
-                                track_pred.last_frame_classified,
-                                classifier.labels,
                                 classifier.id,
                                 track.received_at,
                             )
-                    if predicting_track_id is None:
+                    if classify and predicting_track_id is None:
                         submit_prediction(clip, monitored_tracks, tracking_events)
     except:
         logging.error("Error running classifier restarting ..", exc_info=True)
-        if PROCESS_LOAD:
+        if classify and PROCESS_LOAD:
             from piclassifier.utils import kill_process_with_timeout
 
             kill_process_with_timeout(classifier_process)
         return
+    finally:
+        if dbus_service:
+            dbus_service.quit()
 
 
-# class DefaultTracking:
-#     def
+def save_metadata(cptv_file, clip, timestamp, tracking_version):
+    # write in temp dir then move next to the final cptv, so the postprocess
+    # watcher never sees a partially written file
+    # timestamp is epoch seconds
+    clip.video_start_time = datetime.fromtimestamp(timestamp)
+    temp_meta = Path(cptv_file).with_suffix(".txt")
+    meta_name = temp_meta.parent.parent / temp_meta.name
+
+    meta_data = clip.get_metadata(None)
+    meta_data["algorithm"] = {}
+    meta_data["algorithm"]["tracker_version"] = f"PI-MEDIUM-{tracking_version}"
+    meta_data["metadata_source"] = "PI"
+    from ml_tools.tools import CustomJSONEncoder
+    import json
+
+    logging.info("Saving metadata to %s", meta_name)
+    with open(temp_meta, "w") as f:
+        json.dump(meta_data, f, cls=CustomJSONEncoder)
+    os.rename(temp_meta, meta_name)
 
 
 def init_trackers(tracking_config):
@@ -964,4 +1219,7 @@ def run_classifier_process():
 
 
 if __name__ == "__main__":
-    main()
+    from config.thermalconfig import ThermalConfig
+
+    thermal_config = ThermalConfig.load_from_file()
+    main(thermal_config)

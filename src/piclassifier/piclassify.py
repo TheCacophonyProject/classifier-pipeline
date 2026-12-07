@@ -21,6 +21,12 @@ from pathlib import Path
 from piclassifier import utils
 from .signals import STOP_SIGNAL, SKIP_SIGNAL, SNAPSHOT_SIGNAL, PARSING_FILE, PARSED
 from multiprocessing import Queue, Process
+from .extraservices import (
+    run_classifier,
+    run_postprocess,
+    start_service,
+    watch_services,
+)
 
 SOCKET_NAME = "/var/run/lepton-frames"
 VOSPI_DATA_SIZE = 160
@@ -68,26 +74,38 @@ def parse_args():
 
 
 # Links to socket and continuously waits for 1 connection
-def main(thermal_config=None):
+def main(thermal_config=None, parse_file=None):
     init_logging()
     args = parse_args()
-
+    if parse_file:
+        args.file = parse_file
     config = Config.load_from_file(args.config_file)
     if thermal_config is None or args.thermal_config_file is not None:
         thermal_config = ThermalConfig.load_from_file(args.thermal_config_file)
 
     other_services = []
     if args.file:
-        if thermal_config.base_motion.run_classifier:
+        if (
+            thermal_config.base_motion.run_classifier
+            or thermal_config.base_motion.postprocess
+        ):
             other_services.append(start_service(run_classifier))
+
         from config.timewindow import TimeWindow, RelAbsTime
 
         thermal_config.recorder.rec_window = TimeWindow(
             RelAbsTime(""), RelAbsTime(""), None, None, 0
         )
         parse_cptv(
-            args.file, config, thermal_config, args.preview_type, args.fps, args.seed
+            args.file,
+            config,
+            thermal_config,
+            args.preview_type,
+            args.fps,
+            args.seed,
+            thermal_config.base_motion.postprocess,
         )
+
         for service in other_services:
             try:
                 utils.kill_process_with_timeout(service["process"])
@@ -98,18 +116,15 @@ def main(thermal_config=None):
     process_queue = Queue()
     response_queue = Queue()
 
+    # must be before any processes are started, see monitor_file
+    monitor_thread = monitor_file(file_changed, thermal_config.config_file)
+
     # TODO this will break things if we ever have different resolution or FPS
     headers = default_headers()
     processor = get_processor(
         process_queue, response_queue, config, thermal_config, headers
     )
     processor.start()
-
-    monitor_thread = Thread(
-        target=monitor_file, args=(file_changed, thermal_config.config_file)
-    )
-    monitor_thread.daemon = True
-    monitor_thread.start()
 
     # get a cloned window so we dont update it
     if not thermal_config.recorder.use_low_power_mode:
@@ -129,8 +144,11 @@ def main(thermal_config=None):
         if os.path.exists(SOCKET_NAME):
             raise
     logging.info("running as thermal")
-
-    if thermal_config.base_motion.run_classifier:
+    # In postprocess mode only, could possibly start up the classifier only when a file for postprocessing
+    if (
+        thermal_config.base_motion.run_classifier
+        or thermal_config.base_motion.postprocess
+    ):
         other_services.append(start_service(run_classifier))
     if thermal_config.base_motion.postprocess:
         other_services.append(start_service(run_postprocess))
@@ -212,27 +230,6 @@ def main(thermal_config=None):
 shutdown_event = Event()
 
 
-def start_service(start_fn):
-    return {"process": start_fn(), "start_fn": start_fn}
-
-
-def watch_services(services, stop_event):
-    while not stop_event.wait(5 * 60):
-        for service in services:
-            process = service["process"]
-            if not process.is_alive():
-                logging.warning(
-                    "Service %s died (exit code %s), restarting",
-                    service["start_fn"].__name__,
-                    process.exitcode,
-                )
-                try:
-                    utils.kill_process_with_timeout(process, timeout=2)
-                except:
-                    pass
-                service["process"] = service["start_fn"]()
-
-
 def wait_for_shutdown():
     def handle_signal(signum, frame):
         logging.info("Received signal %s, shutting down", signum)
@@ -250,7 +247,7 @@ def file_changed(event):
     shutdown_event.set()
 
 
-def parse_cptv(file, config, thermal_config, preview_type, fps, seed):
+def parse_cptv(file, config, thermal_config, preview_type, fps, seed, postprocess):
     from .piclassifier import PiClassifier
 
     # this doesnt matter since it will get read from file later
@@ -274,7 +271,25 @@ def parse_cptv(file, config, thermal_config, preview_type, fps, seed):
         thermal_config.base_motion.run_classifier,
         preview_type,
     )
+    postprocess_process = None
+    if postprocess:
+        logging.info("Running post processing")
+        import multiprocessing
+
+        # set once the file is parsed so postprocess exits after processing it
+        # TODO race: postprocess starts watching only after its slow imports, so a short
+        # file can be written before then, and only_new_files skips the startup scan,
+        # so it exits without processing it. Could rescan for files newer than now on exit_event
+        exit_event = multiprocessing.Event()
+        postprocess_process = run_postprocess(
+            only_new_files=True, exit_event=exit_event
+        )
     pi_classifier.parse_file(file, fps, seed)
+
+    if postprocess_process:
+        logging.info("Waiting for post process to finish")
+        exit_event.set()
+        postprocess_process.join()
     pi_classifier.service.quit()
 
 
@@ -567,34 +582,3 @@ def default_headers():
         firmware="",
     )
     return headers
-
-
-# saves import in main process
-def _postprocess_main():
-    from piclassifier.postprocess import main
-
-    main()
-
-
-def run_postprocess():
-    p_processor = Process(
-        target=_postprocess_main,
-        args=(),
-    )
-    p_processor.start()
-    return p_processor
-
-
-def _classifier_main():
-    from .servemodel import main
-
-    main()
-
-
-def run_classifier():
-    p_processor = Process(
-        target=_classifier_main,
-        args=(),
-    )
-    p_processor.start()
-    return p_processor
