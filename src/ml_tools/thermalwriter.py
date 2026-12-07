@@ -101,7 +101,8 @@ def create_tf_example(sample, data, features, labels, country_code):
     #     filtereds.append(np.zeros((filtereds[0].shape),dtype = np.uint8))
     #     thermal_norm.append(np.zeros((thermal_norm[0].shape),dtype=np.uint8))
 
-    thermal_raw = np.array(thermal_raw)
+    # thermal is raw centi kelvin, rounding to uint16 loses < 0.01 celcius
+    thermal_raw = np.uint16(np.clip(np.rint(np.array(thermal_raw)), 0, 65535))
     filtered = np.array(filtered)
     thermal_norm = np.array(thermal_norm)
     frame_indices = np.array(frame_indices)
@@ -138,8 +139,9 @@ def create_tf_example(sample, data, features, labels, country_code):
             str(sample.source_file).encode("utf8")
         ),
         "image/source_id": tfrecord_util.bytes_feature(str(image_id).encode("utf8")),
-        "image/thermal_raw_encoded": tfrecord_util.float_list_feature(
-            thermal_raw.ravel()
+        # new key so these can't be read as the old 0-1 thermal_raw_encoded
+        "image/thermal_ck_encoded": tfrecord_util.bytes_feature(
+            thermal_raw.ravel().tobytes()
         ),
         "image/filtered_encoded": tfrecord_util.float_list_feature(filtered.ravel()),
         "image/thermal_norm_encoded": tfrecord_util.float_list_feature(
@@ -194,7 +196,7 @@ def get_data(source_file, excluded_tags, extra_args):
     import cv2
     import math
     from ml_tools.dataset import filter_track
-    from ml_tools.preprocess import preprocess_frame_v2
+    from ml_tools.preprocess import preprocess_frame_v2, THERMAL_NORM_RAW
 
     # prepare the sample data for saving
     ENLARGE_FOR_AUGMENT = True
@@ -209,20 +211,16 @@ def get_data(source_file, excluded_tags, extra_args):
     if ENLARGE_FOR_AUGMENT:
         # allow extra pixels for augmentation
         resize_dim = int(math.floor(mosaic_dim * 1.41))
-    if source_file.suffix == ".hdf5":
-        from ml_tools.trackdatabase import TrackDatabase
-
-        raise Exception("Need to implement min max filtered values for hdf5 track")
-
-        db = TrackDatabase(clip_samples[0].source_file)
-    else:
-        db = RawDatabase(source_file)
-        db.load_frames()
+    db = RawDatabase(source_file)
+    db.load_frames()
     # going to redo segments to get rid of ffc segments
     rng = np.random.default_rng(seed=db.timestamp)
 
     try:
-        clip_meta = db.get_clip_meta(extra_args.get("tag_precedence"))
+        clip_meta = db.get_clip_meta(
+            extra_args.get("tag_precedence"),
+            use_yolo=extra_args.get("use_yolo", False),
+        )
         frame_temp_median = clip_meta.frame_temp_median
 
         # group samples by track_id
@@ -252,6 +250,9 @@ def get_data(source_file, excluded_tags, extra_args):
             # GP All assumes we dont have a track over multiple bins (Whcih we probably never want)
             if extra_args.get("use_segments", True):
                 segment_types = extra_args.get("segment_types")
+                inference = extra_args.get("inference", False)
+                # inference needs every segment, so never cap them
+                max_segments = None if inference else extra_args.get("max_segments")
                 # loading segments here again as this has access to ffc frames
                 track.get_segments(
                     segment_width=extra_args.get("segment_width", 25),
@@ -261,11 +262,11 @@ def get_data(source_file, excluded_tags, extra_args):
                     dont_filter=extra_args.get("dont_filter_segment", False),
                     skip_ffc=extra_args.get("skip_ffc", True),
                     ffc_frames=clip_meta.ffc_frames,
-                    max_segments=extra_args.get("max_segments"),
+                    max_segments=max_segments,
                     frame_min_mass=extra_args.get("min_mass"),
                     filter_by_fp=extra_args.get("filter_by_fp"),
                     rng=rng,
-                    inference=False,
+                    inference=inference,
                 )
             else:
                 filter_by_lq = extra_args.get("filter_by_lq", False)
@@ -317,6 +318,8 @@ def get_data(source_file, excluded_tags, extra_args):
                             crop_rectangle,
                             original_dim=mosaic_dim,
                             enlarge=False,
+                            # write raw centi kelvin, normalized at train time
+                            thermal_norm=THERMAL_NORM_RAW,
                         )
                         if result is None:
                             by_frame_number[frame_number] = None
@@ -339,12 +342,15 @@ def get_data(source_file, excluded_tags, extra_args):
 
                         by_frame_number[frame_number] = cropped_frame
                     else:
-                        cropped_frame, _ = by_frame_number[frame_number]
-
+                        # random sections never share frames between samples, if
+                        # this changes mean_value and data_region need caching too
+                        raise ValueError(
+                            f"Frame {frame_number} used by more than one sample"
+                        )
                     assert cropped_frame.thermal.shape == (
                         resize_dim,
                         resize_dim,
-                    ), f"Shape is wrong {cropped_frame.region}"
+                    ), f"Shape is wrong {cropped_frame.region} should be {resize_dim} got {cropped_frame.thermal.shape} track region {region} frame {frame_number}"
                     # GP could handle each type separately, may be instances where one is valid
                     if (
                         cropped_frame is not None

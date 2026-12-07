@@ -113,31 +113,72 @@ class ClipClassifier:
         reuse_frames=None,
         track=False,
         calculate_thumbnails=False,
+        output_dir=None,
+        split_file=None,
+        split_dataset="test",
     ):
         # IF passed a dir extract all cptv files, if a cptv just extract this cptv file
-        if not os.path.exists(source):
+        if not os.path.exists(source) and split_file is None:
             logging.error("Could not find file or directory %s", source)
             return
-        if os.path.isfile(source):
-            self.process_file(
-                source,
-                cache=cache,
-                reuse_frames=reuse_frames,
-                track=track,
-                calculate_thumbnails=calculate_thumbnails,
-            )
-            return
-        for folder_path, _, files in os.walk(source):
-            for name in files:
-                if os.path.splitext(name)[1] in [".mp4", ".cptv", ".avi"]:
-                    full_path = os.path.join(folder_path, name)
+
+        def output_file(full_path):
+            # mirror the file's location under source so metadata names don't collide
+            if output_dir is None:
+                return None
+            if os.path.isfile(source):
+                rel_path = os.path.basename(full_path)
+            else:
+                rel_path = os.path.relpath(full_path, source)
+            return os.path.join(output_dir, os.path.splitext(rel_path)[0] + ".txt")
+
+        if split_file is not None:
+            with open(split_file, "r") as f:
+                split = json.load(f)
+            # split sources are absolute paths on the machine the split was made on,
+            # keep only <subfolder>/<file> and look for them under source
+            files = [
+                os.path.join(source, *Path(rec["source"]).parts[-2:])
+                for rec in split[split_dataset]
+            ]
+        elif os.path.isfile(source):
+            files = [source]
+        else:
+            files = [
+                os.path.join(folder_path, name)
+                for folder_path, _, names in os.walk(source)
+                for name in names
+                if os.path.splitext(name)[1] in [".mp4", ".cptv", ".avi"]
+            ]
+        logging.info("Processing %s files", len(files))
+        for i, full_path in enumerate(files):
+            out_file = output_file(full_path)
+            if out_file is not None and os.path.exists(out_file):
+                logging.info("Skipping %s already have %s", full_path, out_file)
+                continue
+            if split_file is not None:
+                logging.info("Processing %s/%s %s", i + 1, len(files), full_path)
+                # dont let one bad file stop a long run
+                try:
                     self.process_file(
                         full_path,
                         cache=cache,
                         reuse_frames=reuse_frames,
                         track=track,
                         calculate_thumbnails=calculate_thumbnails,
+                        output_file=out_file,
                     )
+                except Exception:
+                    logging.error("Error processing %s", full_path, exc_info=True)
+                continue
+            self.process_file(
+                full_path,
+                cache=cache,
+                reuse_frames=reuse_frames,
+                track=track,
+                calculate_thumbnails=calculate_thumbnails,
+                output_file=out_file,
+            )
 
     def process_file(
         self,
@@ -146,27 +187,49 @@ class ClipClassifier:
         reuse_frames=None,
         track=False,
         calculate_thumbnails=False,
+        output_file=None,
     ):
         """
         Process a file extracting tracks and identifying them.
         :param filename: filename to process
         :param enable_preview: if true an MPEG preview file is created.
+        :param output_file: save metadata here instead of overwriting the source metadata
         """
         _, ext = os.path.splitext(filename)
         cache_to_disk = (
             cache if cache is not None else self.config.classify.cache_to_disk
         )
         meta_data = None
+        model = None
+        if self.config.tracking.model is not None and not track:
+            # yolo needs to retrack so the background can be inpainted etc
+            logging.info("Tracking model is set, so always tracking")
+            track = True
         if track:
             logging.info("Doing tracking")
             from track.trackextractor import extract_file
 
+            # load first time only
+            if self.config.tracking.model is not None:
+                if "tracking-model" in self.models:
+                    model = self.models["tracking-model"]
+                else:
+                    from ml_tools.interpreter import Yolo
+
+                    model = Yolo(self.config.tracking.model)
+                    self.models["tracking-model"] = model
             clip, track_extractor, meta_data = extract_file(
-                filename, self.config, cache_to_disk, to_stdout=False, save_meta=False
+                filename,
+                self.config,
+                cache_to_disk,
+                to_stdout=False,
+                save_meta=False,
+                model=model,
             )
         elif ext == ".cptv":
             from track.cliptrackextractor import ClipTrackExtractor
 
+            # never a tracking model here, track is always True when one is set
             track_extractor = ClipTrackExtractor(
                 self.config.tracking,
                 cache_to_disk,
@@ -174,14 +237,10 @@ class ClipClassifier:
                 calculate_filtered=True,
                 verbose=self.config.verbose,
                 calculate_thumbnail_info=calculate_thumbnails,
+                model=model,
             )
             logging.info("Using clip extractor")
 
-        elif ext in [".avi", ".mp4"]:
-            from track.irtrackextractor import IRTrackExtractor
-
-            track_extractor = IRTrackExtractor(self.config.tracking, cache_to_disk)
-            logging.info("Using ir extractor")
         else:
             logging.error("Unknown extention %s", ext)
             return False
@@ -239,9 +298,11 @@ class ClipClassifier:
                 mpeg_filename, clip, predictions_per_model
             )
         models = [self.model] if self.model else self.config.classify.models
+        if output_file is not None:
+            os.makedirs(os.path.dirname(output_file), exist_ok=True)
         meta_data = self.save_metadata(
             meta_data,
-            meta_file,
+            meta_file if output_file is None else output_file,
             clip,
             predictions_per_model,
             models,
@@ -263,6 +324,9 @@ class ClipClassifier:
             model,
             classifier.thresholds_per_label,
             scale_thresholds=classifier.scale_thresholds,
+            short_thresholds_per_label=classifier.short_thresholds_per_label,
+            prediction_weighting=classifier.prediction_weighting,
+            weight_powers=classifier.weight_powers,
         )
         classifier.seed = int(
             clip.video_start_time.timestamp() * 1000000
@@ -476,6 +540,9 @@ class ClipClassifier:
             model,
             classifier.thresholds_per_label,
             scale_thresholds=classifier.scale_thresholds,
+            short_thresholds_per_label=classifier.short_thresholds_per_label,
+            prediction_weighting=classifier.prediction_weighting,
+            weight_powers=classifier.weight_powers,
         )
         predictions.model_load_time = time.time() - start
         if seed is None:
@@ -543,6 +610,7 @@ class ClipClassifier:
                             clip.crop_rectangle,
                             enlarge=classifier.enlarge,
                             new_max=255.0,
+                            thermal_norm=classifier.params.thermal_norm,
                         )
                     elif classifier.params.diff_norm:
                         # support for previous models is obselete now
@@ -663,6 +731,7 @@ class ClipClassifier:
                 masses.append(segment.mass)
                 pred_frame_numbers.append(segment.frame_indices)
             last_frame_num = data["track"].bounds_history[-1].frame_number
+            track_regions = data["track"].bounds_history
 
             # free memory no longer needed
             segment_frames = None
@@ -725,7 +794,7 @@ class ClipClassifier:
                 "Finished predicting track %s memory %s", track_id, process_mem()
             )
             track_prediction = classifier.track_prediction_from_raw(
-                track_id, pred_frame_numbers, preds, masses
+                track_id, pred_frame_numbers, preds, masses, regions=track_regions
             )
             predictions.prediction_per_track[track_id] = track_prediction
 

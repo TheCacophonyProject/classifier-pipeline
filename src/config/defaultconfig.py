@@ -41,3 +41,19 @@ def deep_copy_map_if_key_not_exist(from_map, to_map):
             deep_copy_map_if_key_not_exist(from_map[key], to_map[key])
         elif key not in to_map:
             to_map[key] = from_map[key]
+
+
+def non_default_values(values, defaults):
+    """The entries of values that differ from defaults, nested dicts are compared
+    key by key so only the changed keys of them are kept"""
+    changed = {}
+    for key, value in values.items():
+        if key not in defaults:
+            changed[key] = value
+        elif isinstance(value, dict) and isinstance(defaults[key], dict):
+            nested = non_default_values(value, defaults[key])
+            if nested:
+                changed[key] = nested
+        elif value != defaults[key]:
+            changed[key] = value
+    return changed
