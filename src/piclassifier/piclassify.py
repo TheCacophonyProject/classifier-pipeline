@@ -277,6 +277,9 @@ def parse_cptv(file, config, thermal_config, preview_type, fps, seed, postproces
         import multiprocessing
 
         # set once the file is parsed so postprocess exits after processing it
+        # TODO race: postprocess starts watching only after its slow imports, so a short
+        # file can be written before then, and only_new_files skips the startup scan,
+        # so it exits without processing it. Could rescan for files newer than now on exit_event
         exit_event = multiprocessing.Event()
         postprocess_process = run_postprocess(
             only_new_files=True, exit_event=exit_event

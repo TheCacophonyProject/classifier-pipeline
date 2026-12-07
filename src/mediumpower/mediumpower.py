@@ -313,7 +313,7 @@ def medium_power(connection, frame_queue, parse_recv):
                 # disconnected
                 return True
             extra_b = None
-            # may be we are receiving non recording data
+            # maybe we are receiving non recording data
             if monitor_thread is None:
                 watch_config()
             continue
@@ -359,7 +359,7 @@ def medium_power(connection, frame_queue, parse_recv):
         extra_b = extra_b[inital_header_length:]
         from mediumpower.cptvwriter import CPTVWriter
 
-        # write header and cptv file seperately and then concat later
+        # write header and cptv file separately and then concat later
         # this way can write header with total frames and min max value
         writer = CPTVWriter(formatted_time, config.base_motion.postprocess)
         if frame_queue is not None:
@@ -402,6 +402,8 @@ def medium_power(connection, frame_queue, parse_recv):
                 send_nonblocking(connection, status_message(FAIL_MESSAGE, timestamp))
                 # once tested this file could be deleted instead
                 finished = True
+                # drop the header and frame bytes left over from this recording
+                extra_b = None
                 break
 
             clear_index = byte_data.find(b"clear")
@@ -416,6 +418,8 @@ def medium_power(connection, frame_queue, parse_recv):
                 writer.write(byte_data)
             elif byte_data.find(b"abort") > -1:
                 logging.info("Received abort signal")
+                # might have another start
+                extra_b = byte_data[byte_data.find(b"abort") + len("abort") :]
                 if frame_queue is not None:
                     frame_queue.put(ABORT_SIGNAL)
                 writer.remove()
@@ -473,7 +477,7 @@ def medium_power(connection, frame_queue, parse_recv):
 
                     if min_value is None or frame_min < min_value:
                         min_value = frame_min
-                    if max_value is None or max_value > frame_max:
+                    if max_value is None or frame_max > max_value:
                         max_value = frame_max
 
                     if frame_queue is not None:
@@ -840,19 +844,19 @@ def _predict_and_apply(
             time.time() - start,
             len(track),
         )
-        predicted_as = classifier.labels[track_pred.best_label_index]
-        conf = track_pred.normalized_best_score()
-        now = datetime.now()
-        tracking_events.append(
-            (
-                track_pred.track_id,
-                predicted_as,
-                conf,
-                last_region,
-                track_pred.last_frame_classified,
-                now.strftime("%B %d, %Y %I:%M:%S %p"),
-            )
-        )
+        # predicted_as = classifier.labels[track_pred.best_label_index]
+        # conf = track_pred.normalized_best_score()
+        # now = datetime.now()
+        # tracking_events.append(
+        #     (
+        #         track_pred.track_id,
+        #         predicted_as,
+        #         conf,
+        #         last_region,
+        #         track_pred.last_frame_classified,
+        #         now.strftime("%B %d, %Y %I:%M:%S %p"),
+        #     )
+        # )
         if timestamp is not None:
             logging.info(
                 "Prediction behind by %s",

@@ -380,7 +380,7 @@ class DbusService:
             "Tracking?  %s region %s prediction %s track %s",
             tracking,
             region,
-            track_prediction.description(),
+            None if track_prediction is None else track_prediction.description(),
             track.id,
         )
         if not self.ready:
