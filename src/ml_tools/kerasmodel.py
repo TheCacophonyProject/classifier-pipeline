@@ -23,7 +23,13 @@ from ml_tools.datasetstructures import SegmentType
 from ml_tools.interpreter import Interpreter
 from classify.trackprediction import TrackPrediction
 from ml_tools.hyperparams import HyperParams
+from ml_tools.preprocess import THERMAL_FORMAT_CENTIKELVIN
 from ml_tools import thermaldataset
+from ml_tools.thermaldataset import (
+    STAGE_REFERENCE_EPOCHS,
+    cutmix_stage_epochs,
+    scale_stage_epoch,
+)
 from ml_tools.resnet.wr_resnet import WRResNet
 
 from ml_tools import irdataset
@@ -76,14 +82,15 @@ class KerasModel(Interpreter):
         self.epochs = None
         self.run_over_network = run_over_network
         # dictionary containing current hyper parameters
-        self.params = HyperParams()
+        self.params = HyperParams(train_config.hyper_params if train_config else {})
         self.data_type = None
+        # set by load_training_meta
+        self.thermal_format = THERMAL_FORMAT_CENTIKELVIN
         self.data_dir = data_dir
         if train_config:
             self.log_base = train_config.train_dir / "logs"
             self.log_dir = self.log_base
             self.checkpoint_folder = train_config.train_dir / "checkpoints"
-            self.params.update(train_config.hyper_params)
             self.data_type = train_config.type
         self.labels = labels
         self.preprocess_fn = None
@@ -223,6 +230,16 @@ class KerasModel(Interpreter):
         elif pretrained_model == "efficientnetv2b3":
             return (
                 tf.keras.applications.EfficientNetV2B3(
+                    weights=weights,
+                    include_top=False,
+                    input_tensor=input,
+                ),
+                None,
+            )
+        elif pretrained_model == "convnext":
+            # convnext normalizes its input internally, like efficientnet
+            return (
+                tf.keras.applications.ConvNeXtTiny(
                     weights=weights,
                     include_top=False,
                     input_tensor=input,
@@ -563,6 +580,15 @@ class KerasModel(Interpreter):
             self.model.save(
                 str(self.checkpoint_folder / run_name / f"{run_name}.keras")
             )
+        # only after training, save is also called before training starts
+        thresholds = None
+        if history is not None:
+            try:
+                thresholds = self.save_val_thresholds(
+                    run_name, multi_input=multi_input, enlarge=enlarge
+                )
+            except:
+                logging.error("Could not calculate val thresholds", exc_info=True)
         self.save_metadata(
             run_name,
             history,
@@ -571,7 +597,68 @@ class KerasModel(Interpreter):
             fine_tune,
             multi_input=multi_input,
             enlarge=enlarge,
+            thresholds=thresholds,
         )
+
+    def save_val_thresholds(self, run_name, multi_input=False, enlarge=True):
+        """
+        Best per label thresholds on the validation set, same as modelevaluate.py
+        writes {run_name}-val-thresholds.json and the precision recall plots to the run dir
+        """
+
+        from modelevaluate import (
+            best_threshold_for_ds,
+            has_activation,
+            add_sigmoid_output,
+        )
+
+        run_dir = self.checkpoint_folder / run_name
+        val_dataset, _ = get_dataset(
+            self.data_dir / "validation",
+            self.data_type,
+            self.labels,
+            batch_size=64,
+            image_size=self.params.output_dim[:2],
+            preprocess_fn=self.preprocess_fn,
+            augment=False,
+            resample=False,
+            include_features=self.params.mvm,
+            one_hot=True,
+            deterministic=True,
+            shuffle=False,
+            excluded_labels=self.excluded_labels,
+            remapped_labels=self.remapped_labels,
+            multi_label=self.params.multi_label,
+            include_track=True,
+            channels=self.params.channels,
+            num_frames=self.params.square_width**2,
+            pads=self.pads,
+            thermal_norm=self.params.thermal_norm,
+            thermal_format=self.thermal_format,
+            tf_mappings=getattr(self, "tf_mappings", None),
+            multi_input=multi_input,
+            enlarge=enlarge,
+        )
+        # thresholds are on probabilities, models trained on logits need a sigmoid
+        model = self.model
+        if not has_activation(model):
+            model = add_sigmoid_output(model)
+
+        plots_dir = run_dir / "val-thresholds"
+        plots_dir.mkdir(parents=True, exist_ok=True)
+        thresholds = best_threshold_for_ds(
+            model,
+            self.labels,
+            val_dataset,
+            plots_dir / f"{run_name}-thresholds",
+        )
+        thresh_dict = {
+            label: float(thresh) for label, thresh in zip(self.labels, thresholds)
+        }
+        logging.info("Writing best val thresholds %s", thresh_dict)
+        with (run_dir / f"{run_name}-val-thresholds.json").open("w") as f:
+            json.dump(thresh_dict, f, indent=4)
+        return thresh_dict
 
     def save_metadata(
         self,
@@ -582,6 +669,7 @@ class KerasModel(Interpreter):
         fine_tune=None,
         multi_input=False,
         enlarge=True,
+        thresholds=None,
     ):
         #  save metadata
         if run_name is None:
@@ -589,7 +677,7 @@ class KerasModel(Interpreter):
         model_stats = {}
         model_stats["name"] = self.params.model_name
         model_stats["labels"] = self.labels
-        model_stats["enlarge"] = True
+        model_stats["enlarge"] = enlarge
 
         model_stats["multi_input"] = multi_input
 
@@ -611,6 +699,10 @@ class KerasModel(Interpreter):
         if rebalance:
             model_stats["rebalance"] = rebalance
         model_stats["pads"] = self.pads.to_dict()
+        if thresholds is not None:
+            # best val thresholds by label, not used by the interpreter which reads
+            # "thresholds"
+            model_stats["original_thresholds"] = thresholds
         if history:
             json_history = {}
             for key, item in history.items():
@@ -698,6 +790,8 @@ class KerasModel(Interpreter):
         self.labels, tf_mappings = apply_label_mapping(
             self.labels, self.excluded_labels, self.remapped_labels
         )
+        # kept for building the validation set when saving thresholds
+        self.tf_mappings = tf_mappings
         logging.info(
             "Applied label remapping from %s have model labels of %s",
             self.orig_labels,
@@ -823,6 +917,8 @@ class KerasModel(Interpreter):
             num_frames=self.params.square_width**2,
             channels=self.params.channels,
             pads=self.pads,
+            thermal_norm=self.params.thermal_norm,
+            thermal_format=self.thermal_format,
             tf_mappings=tf_mappings,
             downsize_fp=True,
             rebalance=rebalance,
@@ -830,6 +926,7 @@ class KerasModel(Interpreter):
             use_jitter=use_jitter or None,
             epoch_size=100 if test else None,
             current_epoch=CURRENT_EPOCH,
+            expected_epochs=self.params.expected_epochs,
             enlarge=not dont_enlarge,
         )
 
@@ -852,6 +949,8 @@ class KerasModel(Interpreter):
             num_frames=self.params.square_width**2,
             channels=self.params.channels,
             pads=self.pads,
+            thermal_norm=self.params.thermal_norm,
+            thermal_format=self.thermal_format,
             tf_mappings=tf_mappings,
             multi_input=multi_input,
             epoch_size=100 if test else None,
@@ -867,10 +966,18 @@ class KerasModel(Interpreter):
             run_name, fine_tune=fine_tune, rebalance=rebalance, enlarge=not dont_enlarge
         )
 
+        # early stopping waits until cutmix has eased off to its medium stage
+        early_stop_start, _ = cutmix_stage_epochs(self.params.expected_epochs)
+        logging.info(
+            "Expected epochs %s, early stopping starts from epoch %s",
+            self.params.expected_epochs,
+            early_stop_start,
+        )
         checkpoints = self.checkpoints(
             run_name,
             warmup_epochs=2,
             fine_tuning=warm_down,
+            early_stop_start=early_stop_start,
         )
 
         if warm_down:
@@ -884,27 +991,40 @@ class KerasModel(Interpreter):
             )
         else:
 
-            logging.info("Adding layer stepwarmup callback")
-            from ml_tools.thermaldataset import (
-                JITTER_HEAVY_STAGE_EPOCH,
-                JITTER_MEDIUM_STAGE_EPOCH,
+            first_drop_epoch = scale_stage_epoch(
+                LR_FIRST_DROP_FRACTION, self.params.expected_epochs
             )
-
+            second_drop_epoch = scale_stage_epoch(
+                LR_SECOND_DROP_FRACTION, self.params.expected_epochs
+            )
+            target_lr = (
+                self.params.fine_tune_learning_rate
+                if use_jitter or qat
+                else self.params.learning_rate
+            )
             optimizer_fn = optimizer(
-                self.params, steps, self.epochs, fine_tune=fine_tune is not None
+                self.params,
+                steps,
+                self.epochs,
+                fine_tune=fine_tune is not None,
+                target_lr=target_lr,
             )
-            warmup_callback = StepWarmupCallback(
-                target_lr=(
-                    self.params.fine_tune_learning_rate
-                    if use_jitter or qat
-                    else self.params.learning_rate
-                ),
-                warmup_epochs=2,
-                steps_per_epoch=steps,
-                medium_epoch=JITTER_MEDIUM_STAGE_EPOCH,
-                heavy_epoch=JITTER_HEAVY_STAGE_EPOCH,
-            )
-            checkpoints.append(warmup_callback)
+            # cosine is a keras schedule on the optimizer, the step callback sets
+            # the learning rate every batch so would override it
+            if self.params.lr_schedule == "step":
+                logging.info(
+                    "Adding layer stepwarmup callback, learning rate drops at epoch %s and %s",
+                    first_drop_epoch,
+                    second_drop_epoch,
+                )
+                warmup_callback = StepWarmupCallback(
+                    target_lr=target_lr,
+                    warmup_epochs=2,
+                    steps_per_epoch=steps,
+                    first_drop_epoch=first_drop_epoch,
+                    second_drop_epoch=second_drop_epoch,
+                )
+                checkpoints.append(warmup_callback)
 
         if phase2:
             # not used but kept incase revisited
@@ -963,6 +1083,7 @@ class KerasModel(Interpreter):
                 test_files,
                 self.data_type,
                 self.labels,
+                filter_excluded_tracks=False,
                 batch_size=self.params.batch_size,
                 image_size=self.params.output_dim[:2],
                 preprocess_fn=self.preprocess_fn,
@@ -976,6 +1097,8 @@ class KerasModel(Interpreter):
                 num_frames=self.params.square_width**2,
                 channels=self.params.channels,
                 pads=self.pads,
+                thermal_norm=self.params.thermal_norm,
+                thermal_format=self.thermal_format,
                 tf_mappings=tf_mappings,
                 multi_input=multi_input,
                 epoch_size=100 if test else None,
@@ -1130,6 +1253,8 @@ class KerasModel(Interpreter):
             num_frames=self.params.square_width**2,
             channels=self.params.channels,
             pads=self.pads,
+            thermal_norm=self.params.thermal_norm,
+            thermal_format=self.thermal_format,
             downsize_fp=True,
             tf_mappings=tf_mappings,
             multi_input=multi_input,
@@ -1173,6 +1298,7 @@ class KerasModel(Interpreter):
         fine_tuning=False,
         stop_on=("val_loss", "min"),
         warmup_epochs=2,
+        early_stop_start=5,
     ):
         checkpoint_file = self.checkpoint_folder / run_name / "cp.weights.h5"
 
@@ -1235,7 +1361,7 @@ class KerasModel(Interpreter):
         ]
         if not fine_tuning:
             earlyStopping = tf.keras.callbacks.EarlyStopping(
-                start_from_epoch=5,
+                start_from_epoch=early_stop_start,
                 patience=11,
                 monitor=stop_on[0],
                 # monitor=(
@@ -1648,7 +1774,7 @@ def loss(params, from_logits=True):
     )
 
 
-def optimizer(params, steps_per_epoch, epochs, fine_tune=False):
+def optimizer(params, steps_per_epoch, epochs, fine_tune=False, target_lr=None):
     if fine_tune:
         logging.info(
             "Using fine tune cosine optimizer with warm of 2 epochs and final rate %s",
@@ -1662,6 +1788,24 @@ def optimizer(params, steps_per_epoch, epochs, fine_tune=False):
             decay_steps=epochs * int(steps_per_epoch),  # Point where decay finishes
             warmup_target=params.fine_tune_learning_rate,  # Peak fine-tuning learning rate
             warmup_steps=warmup_steps,  # Steps to transition from initial to target
+        )
+    elif params.lr_schedule == "cosine":
+        if target_lr is None:
+            target_lr = params.learning_rate
+        warmup_steps = steps_per_epoch * 2
+        logging.info(
+            "Using cosine optimizer with warm up of 2 epochs to %s decaying over %s epochs",
+            target_lr,
+            params.expected_epochs,
+        )
+        lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
+            initial_learning_rate=0.0,
+            # steps decayed over after the warmup finishes
+            decay_steps=max(params.expected_epochs - 2, 1) * int(steps_per_epoch),
+            # holds at 1% of target_lr once decayed, same as the step schedules final rate
+            alpha=0.01,
+            warmup_target=target_lr,
+            warmup_steps=warmup_steps,
         )
     else:
 
@@ -1740,6 +1884,7 @@ def train_test_model(model, hparams, log_dir, writer, epochs):
         test_files,
         model.type,
         model.labels,
+        filter_excluded_tracks=False,
         batch_size=model.params.batch_size,
         image_size=model.params.output_dim[:2],
         preprocess_fn=model.preprocess_fn,
@@ -2007,10 +2152,20 @@ def metrics(multi_label=True, from_logits=True):
 
 from tensorflow.keras.callbacks import Callback
 
+# Learning rate drops to 0.1x at epoch 6 and 0.01x at epoch 16 of the reference
+# run, scaled to the expected epochs of each run (see StepWarmupCallback)
+LR_FIRST_DROP_FRACTION = 6 / STAGE_REFERENCE_EPOCHS
+LR_SECOND_DROP_FRACTION = 16 / STAGE_REFERENCE_EPOCHS
+
 
 class StepWarmupCallback(Callback):
     def __init__(
-        self, target_lr, warmup_epochs, steps_per_epoch, medium_epoch, heavy_epoch
+        self,
+        target_lr,
+        warmup_epochs,
+        steps_per_epoch,
+        first_drop_epoch,
+        second_drop_epoch,
     ):
         super(StepWarmupCallback, self).__init__()
         self.target_lr = target_lr
@@ -2020,8 +2175,8 @@ class StepWarmupCallback(Callback):
         self.total_warmup_steps = warmup_epochs * steps_per_epoch
         self.global_step = 0
         self.last_lr = None
-        self.medium_epoch = medium_epoch
-        self.heavy_epoch = heavy_epoch
+        self.first_drop_epoch = first_drop_epoch
+        self.second_drop_epoch = second_drop_epoch
 
     def on_train_batch_begin(self, batch, logs=None):
 
@@ -2029,9 +2184,9 @@ class StepWarmupCallback(Callback):
         if self.global_step < self.total_warmup_steps:
             # Linear scaling formula2
             lr = (self.global_step / self.total_warmup_steps) * self.target_lr
-        elif self.global_step <= (self.medium_epoch + 1) * self.steps_per_epoch:
+        elif self.global_step <= self.first_drop_epoch * self.steps_per_epoch:
             lr = self.target_lr
-        elif self.global_step <= (self.heavy_epoch + 1) * self.steps_per_epoch:
+        elif self.global_step <= self.second_drop_epoch * self.steps_per_epoch:
             lr = self.target_lr * 0.1
         else:
             lr = self.target_lr * 0.01

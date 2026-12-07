@@ -12,6 +12,15 @@ import logging
 
 from ml_tools.featurenorms import mean_v, std_v
 from ml_tools.frame import TrackChannels
+from ml_tools.preprocess import (
+    THERMAL_MIN_KV,
+    THERMAL_MAX_KV,
+    THERMAL_NORM_FIXED,
+    THERMAL_NORM_MINMAX,
+    THERMAL_FORMAT_CENTIKELVIN,
+    THERMAL_FORMAT_FIXED,
+    thermal_channel_norm,
+)
 from pathlib import Path
 from ml_tools.tools import saveclassify_image
 
@@ -32,6 +41,42 @@ JITTER_LIGHT_STAGE_PROB = tf.constant(0.1, dtype=tf.float32)
 JITTER_MEDIUM_STAGE_PROB = tf.constant(0.25, dtype=tf.float32)
 JITTER_HEAVY_STAGE_PROB = tf.constant(0.4, dtype=tf.float32)
 
+# Epoch based training stages were tuned on a 33 epoch efficientnetv2b3 run
+# from imagenet weights, so they are kept as fractions of that run's length
+# and scaled to the expected epochs of each run (HyperParams.expected_epochs)
+STAGE_REFERENCE_EPOCHS = 33
+# Cutmix (see video_sequential_cutmix): heavy until epoch 16, medium until 25
+CUTMIX_HEAVY_STAGE_FRACTION = 16 / STAGE_REFERENCE_EPOCHS
+CUTMIX_MEDIUM_STAGE_FRACTION = 25 / STAGE_REFERENCE_EPOCHS
+# Random frame mask (see read_tfrecord): heavy until epoch 15, medium until 25
+FRAME_MASK_HEAVY_STAGE_FRACTION = 15 / STAGE_REFERENCE_EPOCHS
+FRAME_MASK_MEDIUM_STAGE_FRACTION = 25 / STAGE_REFERENCE_EPOCHS
+
+
+def scale_stage_epoch(fraction, expected_epochs=None):
+    """Epoch a stage boundary falls on for a run expected to take expected_epochs,
+    defaults to the reference run length."""
+    if expected_epochs is None:
+        expected_epochs = STAGE_REFERENCE_EPOCHS
+    return int(round(expected_epochs * fraction))
+
+
+def cutmix_stage_epochs(expected_epochs=None):
+    """Returns (heavy stage end, medium stage end) epochs for cutmix."""
+    return (
+        scale_stage_epoch(CUTMIX_HEAVY_STAGE_FRACTION, expected_epochs),
+        scale_stage_epoch(CUTMIX_MEDIUM_STAGE_FRACTION, expected_epochs),
+    )
+
+
+def frame_mask_stage_epochs(expected_epochs=None):
+    """Returns (heavy stage end, medium stage end) epochs for random frame masking."""
+    return (
+        scale_stage_epoch(FRAME_MASK_HEAVY_STAGE_FRACTION, expected_epochs),
+        scale_stage_epoch(FRAME_MASK_MEDIUM_STAGE_FRACTION, expected_epochs),
+    )
+
+
 # Tracks which jitter stage (0=light, 1=medium, 2=heavy) was last announced,
 # so jitter_dataset only tf.prints on the call where the stage actually changes.
 LAST_JITTER_STAGE = tf.Variable(
@@ -41,6 +86,9 @@ LAST_JITTER_STAGE = tf.Variable(
 insect = None
 fp = None
 USE_VELOCITY = False
+# max pixels the augmentation crop is shifted from centre, records have the
+# animal in the central mosaic_size so larger shifts cut off the animal
+MAX_CROP_JITTER = 3.0
 
 
 # labels can be any subset of this, prevents new labels being trained on until we explicitly add them to here
@@ -268,9 +316,12 @@ def load_dataset(filenames, remap_lookup, labels, args):
             repeat_frames=False,
             # args.get("single_input", False),
             current_epoch=args.get("current_epoch"),
+            expected_epochs=args.get("expected_epochs"),
             use_velocity=USE_VELOCITY,
             multi_input=args.get("multi_input", False),
             enlarge=args.get("enlarge", True),
+            thermal_norm=args.get("thermal_norm", THERMAL_NORM_FIXED),
+            thermal_format=args.get("thermal_format", THERMAL_FORMAT_CENTIKELVIN),
         ),
         num_parallel_calls=AUTOTUNE,
         deterministic=deterministic,
@@ -287,13 +338,15 @@ def load_dataset(filenames, remap_lookup, labels, args):
 
     dataset = dataset.filter(filter_nan)
 
-    logging.info("Filtering tracks that have been considered misclassified by umap")
-    excluded_tracks_table = load_excluded_tracks()
-    if excluded_tracks_table is not None:
-        filter_bad_tracks = lambda x, y: tf.math.logical_not(
-            tf.cast(excluded_tracks_table.lookup(y["label"][1]), tf.bool)
-        )
-        dataset = dataset.filter(filter_bad_tracks)
+    # off for the test set so it isn't filtered by the training exclusions
+    if args.get("filter_excluded_tracks", True):
+        logging.info("Filtering tracks that have been considered misclassified by umap")
+        excluded_tracks_table = load_excluded_tracks()
+        if excluded_tracks_table is not None:
+            filter_bad_tracks = lambda x, y: tf.math.logical_not(
+                tf.cast(excluded_tracks_table.lookup(y["label"][1]), tf.bool)
+            )
+            dataset = dataset.filter(filter_bad_tracks)
     if not args.get("include_track", False):
         dataset = dataset.map(
             lambda x, y: (x, {"label": y["label"][0], "num_frames": y["num_frames"]}),
@@ -353,6 +406,7 @@ def load_dataset(filenames, remap_lookup, labels, args):
                 prob=args.get("cutmix_prob", 0.4),
                 current_epoch=args.get("current_epoch"),
                 multi_input=multi_input,
+                expected_epochs=args.get("expected_epochs"),
             )
 
     else:
@@ -368,7 +422,9 @@ def load_dataset(filenames, remap_lookup, labels, args):
             lambda x, y: (tile_input(x, USE_VELOCITY, multi_input), y),
             num_parallel_calls=tf.data.AUTOTUNE,
         )
-    if augment:
+    # dropping channel 0 only helps if the other channels aren't just more thermal
+    visual_channels = [TrackChannels.filtered.name, TrackChannels.thermal_norm.name]
+    if augment and any(c in visual_channels for c in channels):
         dataset = dataset.map(
             lambda x, y: sensor_dropout_augmentation(x, y, multi_input),
             num_parallel_calls=tf.data.AUTOTUNE,
@@ -435,6 +491,27 @@ def randomized_balance_filter(image, label, keep_probs):
 
     # Keep the image if the random roll falls under its maximum target probability
     return random_roll < max_keep_prob
+
+
+@tf.function
+def rotation_crop_offset(angle, crop_size, image_size, max_jitter=MAX_CROP_JITTER):
+    """
+    Random (top, left) for a crop_size crop of an image_size image rotated by angle.
+    The shift from centre is limited so the crop stays inside the rotated image
+    (no rotation fill) and to max_jitter so the animal isn't cut off.
+    A crop_size square shifted by s on each axis stays inside an image_size square
+    rotated by angle while (crop_size / 2 + s) * (|cos| + |sin|) <= image_size / 2
+    """
+    crop_size_f = tf.cast(crop_size, tf.float32)
+    image_size_f = tf.cast(image_size, tf.float32)
+    spread = tf.abs(tf.cos(angle)) + tf.abs(tf.sin(angle))
+    slack = image_size_f / (2.0 * spread) - crop_size_f / 2.0
+    max_shift = tf.cast(tf.floor(tf.clip_by_value(slack, 0.0, max_jitter)), tf.int32)
+    shift = tf.random.uniform([2], -max_shift, max_shift + 1, dtype=tf.int32)
+    # floor centre, clip so the crop never leaves the image when the
+    # size difference is odd
+    max_offset = tf.cast(image_size, tf.int32) - tf.cast(crop_size, tf.int32)
+    return tf.clip_by_value(max_offset // 2 + shift, 0, max_offset)
 
 
 class RandomRotationPerChannelFill(tf.keras.layers.Layer):
@@ -520,6 +597,31 @@ class SequenceRotation(tf.keras.layers.Layer):
         return rotated_sequence, angle
 
 
+def normalize_thermal_channel(images, channel, thermal_norm, centikelvin):
+    """
+    Scale the thermal channel of [frames, h, w, channels] images to 0-255, the tf
+    version of preprocess.normalize_thermal (which is used at inference)
+    """
+    thermal = images[..., channel : channel + 1]
+    if thermal_norm == THERMAL_NORM_FIXED:
+        if not centikelvin:
+            # older records were written already normalized
+            return images
+        thermal = (thermal - THERMAL_MIN_KV) / (THERMAL_MAX_KV - THERMAL_MIN_KV)
+    elif thermal_norm == THERMAL_NORM_MINMAX:
+        # min max is unaffected by the fixed scaling, so works on older records too
+        t_min = tf.reduce_min(thermal, axis=[1, 2, 3], keepdims=True)
+        t_max = tf.reduce_max(thermal, axis=[1, 2, 3], keepdims=True)
+        # flat frames become 0
+        thermal = tf.math.divide_no_nan(thermal - t_min, t_max - t_min)
+    else:
+        raise ValueError(f"Can't train with thermal normalization {thermal_norm}")
+    thermal = tf.clip_by_value(thermal, 0.0, 1.0) * 255.0
+    return tf.concat(
+        [images[..., :channel], thermal, images[..., channel + 1 :]], axis=-1
+    )
+
+
 # order the "image/means" feature is written in, see thermalwriter.py create_tf_example
 MEANS_CHANNEL_ORDER = [
     TrackChannels.thermal.name,
@@ -545,16 +647,31 @@ def read_tfrecord(
     include_track=False,
     num_frames=25,
     channels=[
-        TrackChannels.thermal.name,
+        TrackChannels.thermal_fixed.name,
         TrackChannels.thermal_norm.name,
         TrackChannels.filtered.name,
     ],
     repeat_frames=False,
     current_epoch=None,
+    expected_epochs=None,
     use_velocity=False,
     multi_input=False,
     enlarge=True,
+    thermal_norm=THERMAL_NORM_FIXED,
+    thermal_format=THERMAL_FORMAT_CENTIKELVIN,
 ):
+    # records either hold raw centi kelvin thermal or (older) fixed 0-1 thermal
+    if thermal_format not in (THERMAL_FORMAT_CENTIKELVIN, THERMAL_FORMAT_FIXED):
+        raise ValueError(f"Unknown thermal format {thermal_format}")
+    centikelvin = thermal_format == THERMAL_FORMAT_CENTIKELVIN
+    # channels made from the thermal data, normalized by their name
+    thermal_norms = [thermal_channel_norm(c, thermal_norm) for c in channels]
+    has_thermal = any(n is not None for n in thermal_norms)
+    logging.info(
+        "Thermal format %s normalizing thermal channels %s",
+        thermal_format,
+        [(c, n) for c, n in zip(channels, thermal_norms) if n is not None],
+    )
     logging.info(
         "Read tf record with image %s lbls %s aug  %s  prepr %s only features %s one hot %s include fetures %s num frames %s mosaic_size %s mosaic_enalrged %s padding %s enlarge %s",
         image_size,
@@ -600,10 +717,17 @@ def read_tfrecord(
             tfrecord_format["image/thermal_norm_encoded"] = (
                 tf.io.FixedLenSequenceFeature([], dtype=tf.float32, allow_missing=True)
             )
-        if TrackChannels.thermal.name in channels:
-            tfrecord_format["image/thermal_raw_encoded"] = (
-                tf.io.FixedLenSequenceFeature([], dtype=tf.float32, allow_missing=True)
-            )
+        if has_thermal:
+            if centikelvin:
+                tfrecord_format["image/thermal_ck_encoded"] = tf.io.FixedLenFeature(
+                    [], tf.string
+                )
+            else:
+                tfrecord_format["image/thermal_raw_encoded"] = (
+                    tf.io.FixedLenSequenceFeature(
+                        [], dtype=tf.float32, allow_missing=True
+                    )
+                )
     if include_track:
         tfrecord_format["image/track_id"] = tf.io.FixedLenFeature((), tf.int64, -1)
         # tfrecord_format["image/avg_mass"] = tf.io.FixedLenFeature((), tf.int64, -1)
@@ -629,8 +753,16 @@ def read_tfrecord(
     regions = tf.reshape(regions, [record_frames, 4])
     # written as [thermal, filtered, thermal_norm] per frame, see thermalwriter.py
     means = tf.reshape(means, [record_frames, 3])
-    mean_indices = [MEANS_CHANNEL_ORDER.index(c) for c in channels]
-    frame_means = tf.gather(means, mean_indices, axis=1) * 255.0
+    # thermal channels all use the thermal border mean
+    mean_indices = [
+        MEANS_CHANNEL_ORDER.index(c if n is None else TrackChannels.thermal.name)
+        for c, n in zip(channels, thermal_norms)
+    ]
+    # centi kelvin thermal stays unscaled until normalize_thermal_channel
+    mean_scale = [
+        1.0 if centikelvin and n is not None else 255.0 for n in thermal_norms
+    ]
+    frame_means = tf.gather(means, mean_indices, axis=1) * mean_scale
 
     record_frames = tf.cast(record_frames, tf.int32)
     if load_images:
@@ -645,20 +777,26 @@ def read_tfrecord(
                 filteredencoded,
                 [record_frames, mosaic_larger_size, mosaic_larger_size, 1],
             )
-        if TrackChannels.thermal.name in channels:
-            rawthermal = 255.0 * example["image/thermal_raw_encoded"]
+        if has_thermal:
+            if centikelvin:
+                rawthermal = tf.cast(
+                    tf.io.decode_raw(example["image/thermal_ck_encoded"], tf.uint16),
+                    tf.float32,
+                )
+            else:
+                rawthermal = 255.0 * example["image/thermal_raw_encoded"]
             rawthermal = tf.reshape(
                 rawthermal, [record_frames, mosaic_larger_size, mosaic_larger_size, 1]
             )
 
         rgb_image = None
 
-        for type in channels:
+        for type, norm in zip(channels, thermal_norms):
             if type == TrackChannels.thermal_norm.name:
                 image = thermals
             elif type == TrackChannels.filtered.name:
                 image = filtered
-            elif type == TrackChannels.thermal.name:
+            elif norm is not None:
                 image = rawthermal
             if rgb_image is None:
                 rgb_image = image
@@ -673,6 +811,9 @@ def read_tfrecord(
             rgb_image, rotation_angle = rotation_augmentation(
                 rgb_image, frame_means, training=True
             )
+            crop_offset = rotation_crop_offset(
+                rotation_angle, mosaic_size, mosaic_larger_size
+            )
             random_value = tf.random.uniform(
                 shape=[], minval=0.0, maxval=1.0, dtype=tf.float32
             )
@@ -681,11 +822,17 @@ def read_tfrecord(
                 rgb_image = tf.image.flip_left_right(rgb_image)
                 rotation_angle += math.pi
 
-            rgb_image = tf.image.random_crop(
-                rgb_image, size=[record_frames, mosaic_size, mosaic_size, 3]
+            # same crop for every frame so motion between frames is kept
+            rgb_image = tf.image.crop_to_bounding_box(
+                rgb_image, crop_offset[0], crop_offset[1], mosaic_size, mosaic_size
             )
 
-            logging.info("Applying random frame mask")
+            mask_heavy_end, mask_medium_end = frame_mask_stage_epochs(expected_epochs)
+            logging.info(
+                "Applying random frame mask, heavy until epoch %s, medium until epoch %s, then off",
+                mask_heavy_end,
+                mask_medium_end,
+            )
             # Stage the frame-masking probability by epoch, same boundaries as
             # the cutmix staging above: heavy early on, tapering to off, read
             # live off current_epoch so it tracks training progress. Applied
@@ -704,7 +851,10 @@ def read_tfrecord(
                 return tf.constant(0.0, dtype=tf.float32)
 
             mask_frames_prob = tf.case(
-                [(epoch < 15, heavy_mask_prob), (epoch < 25, medium_mask_prob)],
+                [
+                    (epoch < mask_heavy_end, heavy_mask_prob),
+                    (epoch < mask_medium_end, medium_mask_prob),
+                ],
                 default=off_mask_prob,
             )
 
@@ -717,6 +867,11 @@ def read_tfrecord(
             rgb_image = tf.image.crop_to_bounding_box(
                 rgb_image, padding, padding, mosaic_size, mosaic_size
             )
+
+        # normalize after cropping so min max uses the same area as at inference
+        for i, norm in enumerate(thermal_norms):
+            if norm is not None:
+                rgb_image = normalize_thermal_channel(rgb_image, i, norm, centikelvin)
 
         # double the resolution of each frame (mosaic_size -> mosaic_size * 2)
         if enlarge:
@@ -953,8 +1108,23 @@ def jitter_dataset(x, y, current_epoch, multi_input=False):
 
 
 def prepare_cutmix_dataset(
-    dataset_original, img_size, prob, current_epoch, multi_input=False
+    dataset_original,
+    img_size,
+    prob,
+    current_epoch,
+    multi_input=False,
+    expected_epochs=None,
 ):
+    # Scale the stage boundaries to the length of this run, if unknown use the
+    # reference run length which gives the original boundaries of 16 and 25
+    heavy_end, medium_end = cutmix_stage_epochs(expected_epochs)
+    logging.info(
+        "Cutmix stages for %s expected epochs: heavy until epoch %s, medium until epoch %s, then off",
+        expected_epochs or STAGE_REFERENCE_EPOCHS,
+        heavy_end,
+        medium_end,
+    )
+
     # 1. Create a second dataset and shuffle it to mix different images together
     dataset_shuffled = dataset_original.shuffle(buffer_size=4096)
 
@@ -966,14 +1136,18 @@ def prepare_cutmix_dataset(
     # EpochTrackerCallback across epochs, rather than baking in a constant
     # captured at dataset-construction time.
     cutmix_dataset = zipped_dataset.map(
-        lambda d1, d2: video_sequential_cutmix(d1, d2, current_epoch, multi_input),
+        lambda d1, d2: video_sequential_cutmix(
+            d1, d2, current_epoch, heavy_end, medium_end, multi_input
+        ),
         num_parallel_calls=tf.data.AUTOTUNE,
     )
 
     return cutmix_dataset
 
 
-def video_sequential_cutmix(data1, data2, current_epoch, multi_input=False):
+def video_sequential_cutmix(
+    data1, data2, current_epoch, heavy_end, medium_end, multi_input=False
+):
     # Read the current epoch value from the global variable graph pointer.
     # Doing this here (inside the traced map function) rather than once when
     # the dataset is built means it re-reads the variable's live value on
@@ -992,7 +1166,8 @@ def video_sequential_cutmix(data1, data2, current_epoch, multi_input=False):
 
     # Graph-safe conditional selection based on epoch boundaries
     prob, alpha = tf.case(
-        [(epoch < 16, heavy_stage), (epoch < 25, medium_stage)], default=off_stage
+        [(epoch < heavy_end, heavy_stage), (epoch < medium_end, medium_stage)],
+        default=off_stage,
     )
 
     # # Sampled so it doesn't flood the logs - remove once you've confirmed
@@ -1134,6 +1309,14 @@ def main():
     pads = meta.get("background_average")
     from ml_tools.thermalwriter import MeanData
 
+    channels = config.train.hyper_params.get("channels")
+    if channels is None:
+        channels = [
+            TrackChannels.thermal_fixed.name,
+            TrackChannels.thermal_norm.name,
+            TrackChannels.filtered.name,
+        ]
+    print("Channels are ", channels)
     if pads is None:
         pads = MeanData()
     else:
@@ -1172,7 +1355,7 @@ def main():
     )
     resampled_ds, epoch_size = get_dataset(
         load_dataset,
-        training_folder / "validation",
+        training_folder / "test",
         labels,
         batch_size=32,
         image_size=(160, 160),
@@ -1185,12 +1368,14 @@ def main():
         num_frames=25,
         deterministic=True,
         pads=pads,
+        thermal_format=meta.get("thermal_format", THERMAL_FORMAT_FIXED),
         tf_mappings=tf_mappings,
         rebalance=False,
         current_epoch=tf.Variable(
             0, dtype=tf.int32, trainable=False, name="current_epoch"
         ),
         multi_input=False,
+        channels=channels,
     )
     print("Epoch size is", epoch_size)
     # print(get_distribution(resampled_ds, len(labels), extra_meta=False))
@@ -1213,8 +1398,8 @@ save_index = 0
 
 def save_batch(image_batch, label_batch, labels, save_dir, tracks=False):
     global save_index
-    masks = image_batch["input_mask"]
-    image_batch = image_batch["input_image"]
+    # masks = image_batch["input_mask"]
+    # image_batch = image_batch["input_image"]
 
     # for m in masks:
     # print("masks are ",m[0].shape,m.shape,m[1].shape)

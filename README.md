@@ -176,7 +176,7 @@ Multi frame models use:
 2. Then make a release that starts with `pi-v<version in pyrpoject.toml>`. This will automatically create a release here
 https://pypi.org/project/classifier-pipeline/
 
-3. This can then be installed on via pip
+3. This can then be installed on a PI via pip
 
 # Testing Classification and Tracking
 

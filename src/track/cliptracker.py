@@ -20,6 +20,7 @@ class ClipTracker(ABC):
         calculate_thumbnail_info=False,
         max_frames=None,
     ):
+
         self.max_frames = max_frames
         # config = config.get(self.type, "thermal")
         self.scale = scale
@@ -33,7 +34,7 @@ class ClipTracker(ABC):
         self.cache_to_disk = cache_to_disk
         self.max_tracks = config.max_tracks
         # frame_padding < 3 causes problems when we get small areas...
-        self.frame_padding = max(3, self.config.frame_padding)
+        self.frame_padding = self.config.frame_padding
         # the dilation effectively also pads the frame so take it into consideration.
         # self.frame_padding = max(0, self.frame_padding - self.config.dilation_pixels)
         self.keep_frames = keep_frames
@@ -124,7 +125,6 @@ class ClipTracker(ABC):
         """
         unmatched_regions, matched_tracks = self._match_existing_tracks(clip, regions)
         new_tracks = self._create_new_tracks(clip, unmatched_regions)
-
         unactive_tracks = clip.active_tracks - matched_tracks - new_tracks
         clip.active_tracks = matched_tracks | new_tracks
         stale_tracks = self._filter_inactive_tracks(clip, unactive_tracks)
@@ -210,7 +210,9 @@ class ClipTracker(ABC):
         for region in unmatched_regions:
             # make sure we don't overlap with existing tracks.  This can happen if a tail gets tracked as a new object
             overlaps = [
-                track.last_bound.overlap_area(region) for track in clip.active_tracks
+                track.last_bound.overlap_area(region)
+                for track in clip.active_tracks
+                if track.last_bound.width < 158 and track.last_bound.height < 120
             ]
             if len(overlaps) > 0 and max(overlaps) > (region.area * 0.25):
                 continue
@@ -281,17 +283,20 @@ class ClipTracker(ABC):
         delta_thermal = np.abs(np.float32(thermal) - prev_thermal)
         return delta_thermal, delta_filtered
 
-    def _get_regions_of_interest(self, clip, component_details, centroids=None):
+    def _get_regions_of_interest(
+        self, clip, component_details, centroids=None, source="cv2"
+    ):
         """
         Calculates pixels of interest mask from filtered image, and returns both the labeled mask and their bounding
         rectangles.
         :param filtered: The filtered frame
+        :param source: "cv2" if component_details came from connectedComponentsWithStats,
+        "model" if they came from yolo detections with mask_id as the 6th element
         :return: regions of interest, mask frame
         """
         delta_filtered = self.get_delta_filtered(
             clip,
         )
-
         # we enlarge the rects a bit, partly because we eroded them previously, and partly because we want some context.
         padding = self.frame_padding
         # find regions of interest
@@ -312,7 +317,7 @@ class ClipTracker(ABC):
                 mass=component[4],
                 frame_number=clip.current_frame,
                 centroid=centroid,
-                mask_id=i + 1,
+                mask_id=component[5] if source == "model" else i + 1,
             )
             if self.scale:
                 region.rescale(1 / self.scale)
@@ -320,6 +325,14 @@ class ClipTracker(ABC):
             # Make this min area
             if region.width < self.min_dimension or region.height < self.min_dimension:
                 continue
+
+            if (
+                abs(region.width - clip.crop_rectangle.width) < 4
+                and abs(region.height - clip.crop_rectangle.height) < 4
+            ):
+                logging.debug("Skipping large region %s", region)
+                continue
+
             # GP this needs to be checked for themals 29/06/2022
             if delta_filtered is not None:
                 region_difference = region.subimage(delta_filtered)
@@ -336,12 +349,14 @@ class ClipTracker(ABC):
                     old_region.height - region.height
                 ) / old_region.height
                 if crop_width_fraction > 0.25 or crop_height_fraction > 0.25:
+                    logging.debug("Cropped was ignoring")
                     continue
             elif (
                 self.config.cropped_regions_strategy == "none"
                 or self.config.cropped_regions_strategy is None
             ):
                 if region.was_cropped:
+                    logging.debug("Cropped was ignoring")
                     continue
             elif self.config.cropped_regions_strategy != "all":
                 raise ValueError(
@@ -351,9 +366,13 @@ class ClipTracker(ABC):
                 )
 
             # filter out regions that are probably just noise
-            if self.config.filter_regions_pre_match and (
-                region.pixel_variance < self.config.aoi_pixel_variance
-                and region.mass < self.config.aoi_min_mass
+            if (
+                source == "cv2"
+                and self.config.filter_regions_pre_match
+                and (
+                    region.pixel_variance < self.config.aoi_pixel_variance
+                    and region.mass < self.config.aoi_min_mass
+                )
             ):
                 logging.debug(
                     "%s filtering region %s because of variance %s and mass %s",
@@ -374,7 +393,7 @@ class ClipTracker(ABC):
 
     def filter_tracks(self, clip):
         for track in clip.tracks:
-            track.trim()
+            track.trim(filter_by_mass=self.model is None)
             track.set_end_s(clip.frames_per_second)
 
         [track.calculate_stats() for track in clip.tracks]
@@ -436,6 +455,9 @@ class ClipTracker(ABC):
             clip.filtered_tracks.append(("Track filtered.  Too short", track))
             return True
 
+        if self.model is not None:
+            # dont bother with this stuff for yolo
+            return False
         # discard tracks that do not move enough
 
         if (

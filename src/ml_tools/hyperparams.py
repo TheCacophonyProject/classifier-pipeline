@@ -20,12 +20,15 @@ class HyperParams(dict):
         self["frame_size"] = self.frame_size
         self["segment_width"] = self.segment_width
         self["segment_types"] = self.segment_types
-        self["multi_label"] = False
+        self["multi_label"] = self.multi_label
         self["diff_norm"] = self.diff_norm
         self["thermal_diff_norm"] = self.thermal_diff_norm
+        self["thermal_norm"] = self.thermal_norm
 
         self["channels"] = self.channels
         self["image_modality_dropout"] = self.image_modality_dropout
+        self["expected_epochs"] = self.expected_epochs
+        self["lr_schedule"] = self.lr_schedule
 
     @property
     def channels(self):
@@ -57,6 +60,12 @@ class HyperParams(dict):
     @property
     def remapped_labels(self):
         return self.get("remapped_labels", None)
+
+    @property
+    def thermal_norm(self):
+        # how the thermal channel is normalized, see preprocess.normalize_thermal
+        # models saved before this was added used "fixed"
+        return self.get("thermal_norm", "fixed")
 
     @property
     def thermal_diff_norm(self):
@@ -162,6 +171,14 @@ class HyperParams(dict):
         return self.get("image_modality_dropout", 0.15)
 
     @property
+    def expected_epochs(self):
+        # Number of epochs training is expected to take. The learning rate drops,
+        # cutmix stages and the start of early stopping are scaled to this rather
+        # than the max epochs, so a run that is still learning keeps going at the
+        # final stage. 33 is the length of the run these stages were tuned on.
+        return self.get("expected_epochs", 33)
+
+    @property
     def phase2_freeze_epochs(self):
         # Number of epochs to keep the phase1 backbone (channel_aligner +
         # base model) frozen at the start of phase2 training, so the freshly
@@ -171,7 +188,21 @@ class HyperParams(dict):
 
     @property
     def learning_rate(self):
-        return self.get("learning_rate", 0.0002)
+        # 0.0002 suits fine tuning imagenet weights, models trained from scratch need higher
+        if self.model_name in ["wideresnet", "wr-resnet"]:
+            default = 0.001
+        else:
+            default = 0.0002
+        return self.get("learning_rate", default)
+
+    @property
+    def lr_schedule(self):
+        # "step" drops the learning rate 10x at two points scaled to expected_epochs,
+        # "cosine" decays it smoothly to 1% over expected_epochs. Both warm up first
+        schedule = self.get("lr_schedule", "step")
+        if schedule not in ("step", "cosine"):
+            raise ValueError(f"Unknown lr_schedule {schedule}, expected step or cosine")
+        return schedule
 
     @property
     def learning_rate_decay(self):

@@ -10,6 +10,56 @@ import cv2
 MIN_SIZE = 4
 EDGE = 1
 
+# thermal values are in centi kelvin
+THERMAL_MIN_KV = 27315  # 0 celcius
+THERMAL_MAX_KV = 31515  # 42 celcius
+
+# how preprocess_frame_v2 normalizes the thermal channel
+THERMAL_NORM_FIXED = "fixed"  # THERMAL_MIN_KV - THERMAL_MAX_KV
+THERMAL_NORM_MINMAX = "minmax"  # min max of each frame
+THERMAL_NORM_RAW = "raw"  # leave as centi kelvin, used when writing training records
+
+# training-meta.json thermal_format, records hold raw centi kelvin thermal
+# (image/thermal_ck_encoded) by default
+THERMAL_FORMAT_CENTIKELVIN = "centikelvin"
+# older records hold THERMAL_NORM_FIXED 0-1 values (image/thermal_raw_encoded),
+# their training-meta.json has no thermal_format
+THERMAL_FORMAT_FIXED = "fixed"
+
+
+def thermal_channel_norm(channel, thermal_norm=THERMAL_NORM_FIXED):
+    """
+    Normalization for a channel made from the thermal data, None for other channels.
+    thermal_fixed and thermal_minmax are set by name, thermal uses thermal_norm
+    """
+    if channel == TrackChannels.thermal_fixed.name:
+        return THERMAL_NORM_FIXED
+    if channel == TrackChannels.thermal_minmax.name:
+        return THERMAL_NORM_MINMAX
+    if channel == TrackChannels.thermal.name:
+        return thermal_norm
+    return None
+
+
+def normalize_thermal(thermal, thermal_norm):
+    """Normalize thermal to 0-1 in place where possible"""
+    from ml_tools.imageprocessing import normalize
+
+    if thermal_norm == THERMAL_NORM_FIXED:
+        np.clip(thermal, THERMAL_MIN_KV, THERMAL_MAX_KV, out=thermal)
+        thermal, _ = normalize(thermal, min=THERMAL_MIN_KV, max=THERMAL_MAX_KV)
+    elif thermal_norm == THERMAL_NORM_MINMAX:
+        t_min = np.amin(thermal)
+        t_max = np.amax(thermal)
+        if t_max > t_min:
+            thermal = (thermal - t_min) / (t_max - t_min)
+        else:
+            thermal = np.zeros_like(thermal)
+    elif thermal_norm != THERMAL_NORM_RAW:
+        raise ValueError(f"Unknown thermal normalization {thermal_norm}")
+    return thermal
+
+
 res_x = 120
 res_y = 160
 
@@ -60,40 +110,37 @@ def preprocess_frame_v2(
     original_dim=None,  # represent if we are taking extra padding
     enlarge=True,  # when building a dataset this will be false as resize happens on train time
     new_max=1,
+    thermal_norm=THERMAL_NORM_FIXED,
 ):
     import math
     from ml_tools.imageprocessing import normalize, apply_fair_clahe_cv2
     from ml_tools.frame import repeat_border
     from ml_tools.datasetstructures import MeanData
 
-    THERMAL_MIN_KV = 27315
-    THERMAL_MAX_KV = 31515  # 42 celcius
     if original_dim is None:
         original_dim = out_dim
     median = np.median(frame.thermal)
     # enlarge to
     enlarged_region = region.copy()
     resize_times = None
-    if region.width > out_dim or region.height > out_dim:
-        enlarged_region.enlarge_for_rotation(final_dim=out_dim, extra_needed=0)
+    if region.width > original_dim or region.height > original_dim:
+        # scale the region to original_dim with out_dim - original_dim
+        # extra pixels around it for rotating and cropping at train time
+        enlarged_region.enlarge_for_rotation(
+            final_dim=original_dim, extra_needed=out_dim - original_dim
+        )
     else:
         # we are going to resize up to 4 times.
         MAX_RESIZE = 4
         resize_dim = max(region.width, region.height)
+        # region is <= original_dim so resize_times is always >= 1
         resize_times = min(MAX_RESIZE, original_dim / resize_dim)
-        if resize_times < 1:
-            enlarged_region.enlarge_to(out_dim)
-            # logging.info("Resizing %s enlarging to %s region %s  enlarged %s",resize_times,resize_dim ,region,enlarged_region)
-
-            resize_times = None
-        else:
-
-            extra_padding = (out_dim - (resize_dim * resize_times)) / resize_times
-            if extra_padding > 0:
-                # ceil this and maybe crop it out later
-                extra_padding = math.ceil(extra_padding)
-                enlarged_region.enlarge_to(resize_dim + extra_padding)
-            # logging.info("Resizing %s enlarging to %s region %s  enlarged %s",resize_times,resize_dim + extra_padding,region,enlarged_region)
+        extra_padding = (out_dim - (resize_dim * resize_times)) / resize_times
+        if extra_padding > 0:
+            # ceil this and maybe crop it out later
+            extra_padding = math.ceil(extra_padding)
+            enlarged_region.enlarge_to(resize_dim + extra_padding)
+        # logging.info("Resizing %s enlarging to %s region %s  enlarged %s",resize_times,resize_dim + extra_padding,region,enlarged_region)
         # logging.info("Resizing %s max %s ",resize_dim,out_dim / MAX_RESIZE)
     pad_top = 0
     pad_left = 0
@@ -107,11 +154,11 @@ def preprocess_frame_v2(
         and crop_rectangle.top > enlarged_region.top
     ):
         pad_top = crop_rectangle.top - enlarged_region.top
-    new_width = max(out_dim, min(crop_rectangle.width, enlarged_region.width))
-    new_height = max(
-        out_dim,
-        min(crop_rectangle.height, enlarged_region.height),
-    )
+    # canvas is the full enlarged region, not capped to crop_rectangle, so that
+    # resizing it to out_dim keeps the region at the intended scale, anything
+    # outside crop_rectangle is padded
+    new_width = max(out_dim, enlarged_region.width)
+    new_height = max(out_dim, enlarged_region.height)
     content_region = enlarged_region.copy()
     content_region.crop(crop_rectangle)
     cropped_frame = frame.crop_and_copy_as_float(content_region, make_copy=True)
@@ -148,13 +195,7 @@ def preprocess_frame_v2(
         cropped_frame.filtered = None
         return None
 
-    np.clip(
-        cropped_frame.thermal, THERMAL_MIN_KV, THERMAL_MAX_KV, out=cropped_frame.thermal
-    )
-
-    cropped_frame.thermal, _ = normalize(
-        cropped_frame.thermal, min=THERMAL_MIN_KV, max=THERMAL_MAX_KV
-    )
+    cropped_frame.thermal = normalize_thermal(cropped_frame.thermal, thermal_norm)
 
     # apply paddings
     needs_pad = (
@@ -163,11 +204,12 @@ def preprocess_frame_v2(
         or content_region.width < new_width
         or content_region.height < new_height
     )
-    needs_resize = (
-        cropped_frame.region.width > out_dim or cropped_frame.region.height > out_dim
-    )
+    # check the padded canvas not just the content, cropping to crop_rectangle
+    # can leave content <= out_dim while the canvas (with pad_top/pad_left)
+    # is still bigger than out_dim
+    downsize = new_width > out_dim or new_height > out_dim
 
-    if needs_resize:
+    if downsize:
         # resize the real content first, then pad - padding
         # the full (new_height, new_width) canvas before
         # resizing would resize the border padding along with
@@ -209,7 +251,8 @@ def preprocess_frame_v2(
         # inter cubic can cause values out of range
         np.clip(cropped_frame.filtered, 0, 1, out=cropped_frame.filtered)
         np.clip(cropped_frame.thermal_norm, 0, 1, out=cropped_frame.thermal_norm)
-        np.clip(cropped_frame.thermal, 0, 1, out=cropped_frame.thermal)
+        if thermal_norm != THERMAL_NORM_RAW:
+            np.clip(cropped_frame.thermal, 0, 1, out=cropped_frame.thermal)
         # t_norm = cropped_frame.thermal_norm.copy()
         # t_norm = np.uint8(t_norm*255)
         # cv2.imshow("f",t_norm)
@@ -248,6 +291,15 @@ def preprocess_frame_v2(
     )
 
     # calculate averages of background
+    # GP the border is the outer 2 pixels of the content, which assumes there is a
+    # margin around the region. At inference (out_dim == original_dim) no margin is
+    # added, so this relies on the region already having some space around the animal,
+    # which most tracker regions do. Tight regions (e.g. yolo boxes) can have the border
+    # on the animal, giving a high filtered threshold (animal smeared into the padding,
+    # or the filtered_thresh < 1 assert in repeat_border).
+    # Could be changed to always take an extra 2 pixels each side (out_dim + 4, even
+    # at inference), sample the border from that ring then crop it off before returning.
+    # This changes the area normalize and CLAHE see so inference inputs change slightly
     thermal_border = content_region.get_border(cropped_frame.thermal, 2, crop_rectangle)
     filtered_border = content_region.get_border(
         cropped_frame.filtered, 2, crop_rectangle
@@ -299,13 +351,16 @@ def preprocess_frame_v2(
             (out_dim * 2, out_dim * 2),
             interpolation=cv2.INTER_CUBIC,
         )
-        cropped_frame.clip(0, 1)
+        np.clip(cropped_frame.filtered, 0, 1, out=cropped_frame.filtered)
+        np.clip(cropped_frame.thermal_norm, 0, 1, out=cropped_frame.thermal_norm)
+        if thermal_norm != THERMAL_NORM_RAW:
+            np.clip(cropped_frame.thermal, 0, 1, out=cropped_frame.thermal)
     if new_max != 1:
-        cropped_frame.thermal *= new_max
+        if thermal_norm != THERMAL_NORM_RAW:
+            cropped_frame.thermal *= new_max
         cropped_frame.thermal_norm *= new_max
         cropped_frame.filtered *= new_max
     cropped_frame.preprocessed = True
-
     return cropped_frame, mean_value, data_region
 
 

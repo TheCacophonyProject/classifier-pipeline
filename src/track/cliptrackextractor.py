@@ -25,6 +25,9 @@ from datetime import datetime
 from track.cliptracker import ClipTracker
 import logging
 
+# show debug images of inpainting and tracking
+DEBUG = False
+
 
 class ClipTrackExtractor(ClipTracker):
     PREVIEW = "preview"
@@ -52,6 +55,7 @@ class ClipTrackExtractor(ClipTracker):
         calculate_thumbnail_info=False,
         from_pi=False,
         max_frames=None,
+        model=None,
     ):
         super().__init__(
             config,
@@ -74,6 +78,7 @@ class ClipTrackExtractor(ClipTracker):
         self.update_background = update_background
         self.calculate_filtered = calculate_filtered
         self.weighting_percent = 1
+        self.inpaint = True
         # self.cache_to_disk = cache_to_disk
         # self.max_tracks = config.max_tracks
         # # frame_padding < 3 causes problems when we get small areas...
@@ -86,6 +91,14 @@ class ClipTrackExtractor(ClipTracker):
         # if self.config.dilation_pixels > 0:
         #     size = self.config.dilation_pixels * 2 + 1
         #     self.dilate_kernel = np.ones((size, size), np.uint8)
+        self.model = model
+        if self.config.model and model is None:
+            logging.info("Using yolo model for object detection")
+            from ml_tools.interpreter import Yolo
+
+            self.model = Yolo(self.config.model)
+        if self.model is not None:
+            self.version = f"YOLO{self.model.version()}-{self.version}"
 
     def init_clip(self, clip):
         from cptv_rs_python_bindings import CptvReader
@@ -121,7 +134,10 @@ class ClipTrackExtractor(ClipTracker):
             weight_add = 0.1 / self.weighting_percent
 
         frame = reader.next_frame()
-        clip.update_background(frame.pix)
+        background = frame.pix
+        if self.model and self.inpaint:
+            background = self.inpaint_yolo(clip, background)
+        clip.update_background(background)
         clip._background_calculated()
         self.background_alg = WeightedBackground(
             clip.crop_rectangle.x,
@@ -130,7 +146,62 @@ class ClipTrackExtractor(ClipTracker):
             clip.res_y,
             weight_add,
         )
-        self.background_alg.process_frame(frame.pix)
+        self.background_alg.process_frame(background)
+
+    def inpaint_yolo(self, clip, thermal):
+        """
+        Removes yolo detected objects from thermal by otsu thresholding each detection
+        box and inpainting the hot pixels, so they are not used as background
+        """
+        import cv2
+
+        detections = self.model.predict(thermal)
+        mask = np.zeros(thermal.shape, dtype=np.uint8)
+        res_y, res_x = thermal.shape
+        for det in detections:
+            x = int(round(det["x"]))
+            y = int(round(det["y"]))
+            w = max(1, int(round(det["width"])))
+            h = max(1, int(round(det["height"])))
+
+            if (
+                abs(w - clip.crop_rectangle.width) < 4
+                and abs(h - clip.crop_rectangle.height) < 4
+            ):
+                continue
+            x_end = min(res_x, x + w)
+            y_end = min(res_y, y + h)
+            x = max(0, x)
+            y = max(0, y)
+            if x_end - x < 2 or y_end - y < 2:
+                continue
+            box = np.float32(thermal[y:y_end, x:x_end])
+            box = cv2.normalize(box, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+            # objects are hotter than their surroundings
+            _, box_mask = cv2.threshold(box, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            mask[y:y_end, x:x_end] |= box_mask
+        if not np.any(mask):
+            return thermal
+        # grow the mask to cover the cooler edges of the object
+        mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+        inpainted = cv2.inpaint(np.float32(thermal), mask, 3, cv2.INPAINT_TELEA)
+        if DEBUG:
+            # original | mask | inpainted, original and inpainted on the same scale
+            low = float(np.amin(thermal))
+            high = float(np.amax(thermal))
+            scale = 255 / max(1, high - low)
+            original_img = np.uint8((np.float32(thermal) - low) * scale)
+            inpainted_img = np.uint8(np.clip((inpainted - low) * scale, 0, 255))
+            comparison = np.hstack((original_img, mask * 255, inpainted_img))
+            comparison = cv2.resize(
+                comparison, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST
+            )
+            cv2.imshow("i", comparison)
+            cv2.moveWindow("i", 0, 300)
+
+            cv2.waitKey(0)
+            cv2.destroyAllWindows()
+        return inpainted.astype(thermal.dtype)
 
     def parse_clip(self, clip, process_background=False):
         """
@@ -156,7 +227,6 @@ class ClipTrackExtractor(ClipTracker):
         reader = CptvReader(str(clip.source_file))
         while True:
             frame = reader.next_frame()
-
             if frame is None:
                 break
 
@@ -170,7 +240,6 @@ class ClipTrackExtractor(ClipTracker):
                     [f.thermal for f in clip.frame_buffer.get_last_x(x=45)], axis=0
                 )
                 self.background_alg.process_frame(last_avg)
-
         if not clip.from_metadata and self.do_tracking:
             self.apply_track_filtering(clip)
 
@@ -211,6 +280,7 @@ class ClipTrackExtractor(ClipTracker):
         if self.do_tracking or self.calculate_filtered or self.calculate_thumbnail_info:
             filtered = np.float32(frame.pix) - self.background_alg.background
         if self.do_tracking or self.calculate_thumbnail_info:
+            # done to get the mask regardless of yolo
             from ml_tools.imageprocessing import detect_objects
 
             obj_filtered, threshold = self._get_normalized_filtered_frame(
@@ -219,19 +289,55 @@ class ClipTrackExtractor(ClipTracker):
             _, mask, component_details, centroids = detect_objects(
                 obj_filtered, otsus=False, threshold=threshold, kernel=(5, 5)
             )
-        _ = clip.add_frame(thermal, filtered, mask, ffc_affected)
+            if self.model:
+                centroids = None
+                detections = self.model.predict(thermal)
+                # convert to connectedComponentsWithStats format [x, y, w, h, area]
+                # plus mask_id, the most common mask label inside the box
+                # yolo gives no mask so use the motion mask pixels inside the box as mass
+                component_details = []
+                for det in detections:
+                    x = int(round(det["x"]))
+                    y = int(round(det["y"]))
+                    w = max(1, int(round(det["width"])))
+                    h = max(1, int(round(det["height"])))
+                    masked_region = mask[
+                        max(0, y) : max(0, y + h), max(0, x) : max(0, x + w)
+                    ]
+                    labels = masked_region[masked_region > 0]
+                    mass = len(labels)
+                    mask_id = int(np.bincount(labels).argmax()) if mass > 0 else None
+                    component_details.append([x, y, w, h, mass, mask_id])
+                    # TODO keep confidence and class info
+            else:
+                component_details = component_details[1:]
+                centroids = centroids[1:]
+        clip_frame = clip.add_frame(thermal, filtered, mask, ffc_affected)
         if not self.do_tracking:
+            regions = self._track_regions(clip, clip_frame.frame_number)
+            if clip.from_metadata:
+                # still keep tracked objects out of the background so the
+                # filtered frames used for classifying stay good
+                self._keep_regions_out_of_background(
+                    clip, regions, mask, thermal, filtered
+                )
+            if DEBUG:
+                debug_frame(self.background_alg.background, clip_frame, regions)
             return [], []
 
         new_tracks = []
         stale_tracks = []
+        regions = None
         if not clip.from_metadata:
             regions = []
             if ffc_affected:
                 clip.active_tracks = set()
             else:
                 regions = self._get_regions_of_interest(
-                    clip, component_details[1:], centroids[1:]
+                    clip,
+                    component_details,
+                    centroids=centroids,
+                    source="model" if self.model else "cv2",
                 )
                 new_tracks, stale_tracks = self._apply_region_matchings(clip, regions)
             if not self.from_pi:
@@ -239,20 +345,80 @@ class ClipTrackExtractor(ClipTracker):
                 # selection (classify.thumbnail.best_trackless_thumb); on the
                 # Pi it would just grow unbounded for the life of the clip
                 clip.region_history.append(regions)
+        if regions is None:
+            # from metadata, use the tracks' regions for this frame
+            self._keep_regions_out_of_background(
+                clip,
+                self._track_regions(clip, clip_frame.frame_number),
+                mask,
+                thermal,
+                filtered,
+            )
+        elif self.model:
+            # regions are already filtered for size so whole frame boxes are skipped
+            self._keep_regions_out_of_background(clip, regions, mask, thermal, filtered)
+        if DEBUG:
+            debug_frame(self.background_alg.background, clip_frame, regions)
         return new_tracks, stale_tracks
 
+    def _keep_regions_out_of_background(self, clip, regions, mask, thermal, filtered):
+        """
+        zero the background weights of the object pixels in each region, so objects
+        staying still don't become part of the background.
+        Object pixels are the motion mask pixels, or if there is no mask
+        (not tracking) the filtered pixels above the clip's background threshold
+        """
+        if len(regions) == 0:
+            return
+        if mask is None:
+            logging.warning("Mask was none so claculating using rough method")
+            if filtered is None or clip.background_thresh is None:
+                return
+            avg_change = np.average(thermal) - self.background_alg.get_average()
+            mask = (filtered - avg_change) > clip.background_thresh
+        detected = np.zeros(mask.shape, dtype=bool)
+        for region in regions:
+            detected[
+                max(0, region.top) : region.bottom,
+                max(0, region.left) : region.right,
+            ] |= (
+                region.subimage(mask) > 0
+            )
+        self.background_alg.reset_weights(detected)
 
-def debug_frame(frame):
+    def _track_regions(self, clip, frame_number):
+        """regions of all tracks at frame_number"""
+        regions = []
+        for t in clip.tracks:
+            matches = [r for r in t.bounds_history if r.frame_number == frame_number]
+            if len(matches) == 1:
+                regions.append(matches[0])
+        return regions
+
+
+def debug_frame(background, frame, regions):
     if frame.filtered is None or frame.thermal is None:
         return
     from ml_tools.imageprocessing import normalize
 
+    logging.info("Debugging frame %s", frame.frame_number)
     thermal, _ = normalize(frame.thermal, new_max=255)
     filtered, _ = normalize(frame.filtered, new_max=255)
     import cv2
 
-    cv2.imshow("t", np.uint8(thermal))
+    thermal = cv2.cvtColor(np.uint8(thermal), cv2.COLOR_GRAY2BGR)
+    filtered = cv2.cvtColor(np.uint8(filtered), cv2.COLOR_GRAY2BGR)
+    images = [thermal, filtered]
+    if background is not None:
+        background, _ = normalize(background, new_max=255)
+        background = cv2.cvtColor(np.uint8(background), cv2.COLOR_GRAY2BGR)
+        images.insert(0, background)
+    for region in regions:
+        start = (int(region.left), int(region.top))
+        end = (int(region.right), int(region.bottom))
+        for image in images:
+            cv2.rectangle(image, start, end, (0, 0, 255), 1)
 
-    cv2.imshow("f", np.uint8(filtered))
-    cv2.moveWindow("f", 300, 300)
+    # background, thermal, filtered side by side in one window
+    cv2.imshow("debug", np.hstack(images))
     cv2.waitKey()

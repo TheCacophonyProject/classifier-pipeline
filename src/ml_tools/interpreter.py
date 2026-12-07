@@ -41,10 +41,23 @@ class Interpreter(ABC):
 
         self.params.update(metadata.get("hyperparams", {}))
         self.data_type = metadata.get("type", "thermal")
+        from ml_tools.preprocess import THERMAL_FORMAT_CENTIKELVIN
+
+        # set by load_training_meta when reading tf records
+        self.thermal_format = THERMAL_FORMAT_CENTIKELVIN
 
         self.mapped_labels = metadata.get("mapped_labels")
         self.label_probabilities = metadata.get("label_probabilities")
         self.thresholds_per_label = metadata.get("thresholds")
+        self.short_thresholds_per_label = metadata.get("short_thresholds")
+        self.prediction_weighting = metadata.get("prediction_weighting", False)
+        from classify.trackprediction import DISP_POWER, MASS_POWER
+
+        # powers of (d+1) and (m+1) when weighting predictions, see prediction_weight
+        self.weight_powers = (
+            metadata.get("weight_disp_power", DISP_POWER),
+            metadata.get("weight_mass_power", MASS_POWER),
+        )
         self.preprocess_fn = self.get_preprocess_fn()
         self.preprocess_v2 = metadata.get("v2_preprocess", False)
         self.multi_input = metadata.get("multi_input", False)
@@ -82,6 +95,12 @@ class Interpreter(ABC):
 
     def load_training_meta(self, base_dir):
         from ml_tools.thermalwriter import MeanData
+        from ml_tools.preprocess import (
+            THERMAL_FORMAT_CENTIKELVIN,
+            THERMAL_FORMAT_FIXED,
+            THERMAL_MIN_KV,
+            THERMAL_MAX_KV,
+        )
 
         file = f"{base_dir}/training-meta.json"
         logging.info("loading meta %s", file)
@@ -90,6 +109,8 @@ class Interpreter(ABC):
         self.labels = meta.get("labels", [])
         self.data_type = meta.get("type", "thermal")
         self.dataset_counts = meta.get("counts")
+        # meta written before thermal_format existed is for fixed normalized records
+        self.thermal_format = meta.get("thermal_format", THERMAL_FORMAT_FIXED)
         self.ds_by_label = meta.get("by_label", True)
         self.excluded_labels = meta.get("excluded_labels")
         self.remapped_labels = meta.get("remapped_labels")
@@ -100,8 +121,16 @@ class Interpreter(ABC):
         if pads is None:
             self.pads = MeanData()
         else:
+            thermal_pad = pads["thermal"]
+            if self.thermal_format == THERMAL_FORMAT_CENTIKELVIN:
+                # border means were written in centi kelvin, scale like old records
+                thermal_pad = np.clip(
+                    (thermal_pad - THERMAL_MIN_KV) / (THERMAL_MAX_KV - THERMAL_MIN_KV),
+                    0,
+                    1,
+                )
             self.pads = MeanData(
-                thermal=pads["thermal"],
+                thermal=thermal_pad,
                 filtered=pads["filtered"],
                 thermal_norm=pads["thermal_norm"],
                 frames_used=1,
@@ -109,14 +138,27 @@ class Interpreter(ABC):
             self.pads = self.pads * 255
         logging.info("Pads are %s", self.pads)
 
+    def thresholds_by_label(self, thresholds_per_label, default_thresh=0.8):
+        """
+        thresholds_per_label is a dict of label -> threshold, returns them as an array in
+        self.labels order. Missing labels are default_thresh (0.8) which is treated as no threshold calculated
+        """
+        missing = [l for l in self.labels if l not in thresholds_per_label]
+        if len(missing) > 0:
+            logging.warning("No thresholds for labels %s", missing)
+        return np.array(
+            [thresholds_per_label.get(l, default_thresh) for l in self.labels],
+            dtype=np.float32,
+        )
+
     def confusion_tracks(
         self, dataset, filename, threshold=0.8, thresholds_per_label=None
     ):
-        from sklearn.metrics import confusion_matrix
+        from sklearn.metrics import confusion_matrix, f1_score
         import matplotlib.pyplot as plt
 
         import tensorflow as tf
-        from classify.trackprediction import TrackPrediction
+        from classify.trackprediction import TrackPrediction, most_specific_tag
 
         logging.info(
             "Calculating confusion with threshold %s saving to %s", threshold, filename
@@ -162,139 +204,112 @@ class Interpreter(ABC):
         # for p in y_pred:
         # predicted_categories.append(tf.where(p >= 0.8).numpy().ravel())
         # predicted_categories = np.int64(predicted_categories)
-
         for y, track_id, p in zip(true_categories, track_ids, y_pred):
             # if self.params.multi_label:
             #     y_max = np.argmax(y)
             # else:
             #     y_max = y
             track_pred = pred_per_track.setdefault(
-                track_id, (np.nonzero(y)[0], TrackPrediction(track_id, self.labels))
+                track_id,
+                (
+                    np.nonzero(y)[0],
+                    TrackPrediction(
+                        track_id,
+                        self.labels,
+                        multi_label=True,
+                        parent_mappings=self.parent_mappings,
+                    ),
+                ),
             )
             track_pred[1].classified_frame(None, p, 0)
-        flat_y = []
-        results = []
-        confidences = []
-        raw_class_confidences = []
-        labels = self.labels.copy()
-        labels.append("None")
-        totals_row = np.zeros(len(labels))
 
-        for y_true, pred in pred_per_track.values():
-            preds = np.array([p.prediction for p in pred.predictions])
-            # if we do multi label we may of multiple y_true and preds
-            # otherwise this will calculate the same as before
-            no_smoothing = np.mean(preds, axis=0)
-            preds = np.where(no_smoothing >= 0.5)[0]
-            if len(preds) == 0:
-                preds = [np.argmax(no_smoothing)]
-            if len(y_true) > 1:
-                ll = []
-                for y in y_true:
-                    ll.append(labels[y])
-                logging.info("Have multiple labels %s", ll)
-            covered_preds = set()
-            for y in y_true:
-                totals_row[y] += 1
-                if y in preds:
-                    idx = y
-                    covered_preds.add(idx)
-                    results.append(y)
-                    confidences.append(no_smoothing[y])
-                    raw_class_confidences.append(no_smoothing)
-                    flat_y.append(y)
-
-                    if len(y_true) > 1:
-                        logging.info(
-                            "Pred %s for %s confs %s",
-                            labels[idx],
-                            labels[y],
-                            np.round(100 * no_smoothing),
-                        )
-
-                else:
-                    for idx in preds:
-                        covered_preds.add(idx)
-                        results.append(idx)
-                        confidences.append(no_smoothing[idx])
-                        flat_y.append(y)
-                        raw_class_confidences.append(no_smoothing)
-                        if len(y_true) > 1:
-                            logging.info(
-                                "Wrong Pred %s for %s confs %s",
-                                labels[idx],
-                                labels[y],
-                                np.round(100 * no_smoothing),
-                            )
-
-            # predicted labels with no matching true label (false positives
-            # that the loop above never touched, e.g. y_true=[0], preds=[0,3])
-            nothing_idx = len(labels) - 1
-            for idx in preds:
-                if idx not in covered_preds:
-                    results.append(idx)
-                    confidences.append(no_smoothing[idx])
-                    flat_y.append(nothing_idx)
-                    raw_class_confidences.append(no_smoothing)
-                    logging.info(
-                        "Extra Pred %s with no true label confs %s",
-                        labels[idx],
-                        np.round(100 * no_smoothing),
-                    )
-
-            assert len(results) == len(flat_y)
-        true_categories = np.int64(flat_y)
-        # else:
-        #     predicted_categories = np.int64(tf.argmax(y_pred, axis=1))
-
-        results = np.int64(results)
-        confidences = np.array(confidences)
-
-        # raw_preds_i = np.uint8(raw_preds_i)
-        raw_class_confidences = np.array(raw_class_confidences)
-        npy_file = filename.parent / f"{filename.stem}-raw.npy"
-        logging.info("Saving %s", npy_file)
-        with npy_file.open("wb") as f:
-            np.save(f, true_categories)
-            np.save(f, results)
-            np.save(f, raw_class_confidences)
-            np.save(f, len(pred_per_track))
+        to_run = []
         if thresholds_per_label is not None:
-            thresholds_per_label = np.array(thresholds_per_label)
-            thresholds_per_label[thresholds_per_label < 0.5] = 0.5
+            raw_thresholds = self.thresholds_by_label(thresholds_per_label)
+            # 0 means the label had no samples to calculate a threshold from
+            raw_thresholds[raw_thresholds == 0] = 0.8
+            capped_thresholds = np.clip(raw_thresholds, 0.5, 0.8)
+            logging.info("Capepd thresholds are %s", capped_thresholds)
+            to_run.append(("fscore-capped", capped_thresholds))
+            to_run.append(("fscore-raw", raw_thresholds))
+        to_run.append(
+            (f"{round(100*threshold)}%", np.full(len(self.labels), threshold))
+        )
 
-            preds = results.copy()
-            for i, lbl_thresh in enumerate(thresholds_per_label):
-                pred_mask = preds == i
-                # set these to None
-                conf_mask = confidences < lbl_thresh
-                preds[pred_mask & conf_mask] = len(labels) - 1
-            cm = confusion_matrix(true_categories, preds, labels=np.arange(len(labels)))
+        # one entry per track with its true tag
+        tracks_out = {}
+        for track_id, (y_true, _) in pred_per_track.items():
+            # reduce multiple true labels the same way i.e. bird and chicken is chicken
+            true_tag = most_specific_tag(self.labels, y_true, self.parent_mappings)
+            track_id = track_id.item() if hasattr(track_id, "item") else track_id
+            if isinstance(track_id, bytes):
+                track_id = track_id.decode()
+            tracks_out[track_id] = {
+                "track_id": track_id,
+                "true": true_tag if true_tag is not None else "None",
+            }
+
+        for name, label_thresholds in to_run:
+            logging.info("Using %s thresholds %s", name, label_thresholds)
+            flat_y = []
+            tags = []
+            for track_out, (y_true, track_pred) in zip(
+                tracks_out.values(), pred_per_track.values()
+            ):
+                # predicted_tags only accepts a list or dict
+                track_pred.thresholds_per_label = label_thresholds.tolist()
+                tag = track_pred.predicted_tags(
+                    group_by_parents=True, fallback_to_most_confident=False
+                )
+                # group_by_parents gives a single tag or nothing
+                tag = tag[0] if len(tag) > 0 else "None"
+                flat_y.append(track_out["true"])
+                tags.append(tag)
+
+            # tags that aren't a model label i.e. a common parent such as "mammal"
+            # get their own entry before "None"
+            parent_tags = sorted(
+                set(t for t in flat_y + tags if t != "None" and t not in self.labels)
+            )
+            if len(parent_tags) > 0:
+                logging.info("Parent tags for %s: %s", name, parent_tags)
+            labels = self.labels + parent_tags + ["None"]
+            flat_y = [labels.index(t) for t in flat_y]
+            results = [labels.index(t) for t in tags]
+            totals_row = np.zeros(len(labels))
+            for y in flat_y:
+                totals_row[y] += 1
+            cm = confusion_matrix(flat_y, results, labels=np.arange(len(labels)))
+            # average over the true labels present, predicting "None" counts as a miss
+            # one f1 per entry in labels, in the same order
+            f1 = f1_score(
+                flat_y,
+                results,
+                labels=np.arange(len(labels)),
+                average=None,
+                zero_division=0,
+            ).astype(np.float32)
+            # macro over the true labels present, predicting "None" counts as a miss
+            f1_labels = sorted(set(flat_y) - {labels.index("None")})
+            logging.info("Macro F1 for %s is %s", name, np.mean(f1[f1_labels]))
             # Log the confusion matrix as an image summary.
             figure = plot_confusion_matrix(
                 cm, class_names=labels, totals_row=totals_row
             )
-            fscore_file = filename.parent / f"{filename.stem}-fscore"
-            plt.savefig(fscore_file.with_suffix(".png"), format="png")
+            out_file = filename.parent / f"{filename.stem}-{name}"
+            plt.savefig(out_file.with_suffix(".png"), format="png")
             np.savez(
-                fscore_file.with_suffix(".npz"),
+                out_file.with_suffix(".npz"),
                 cm=np.vstack((cm, totals_row)),
                 labels=labels,
+                f1=f1,
+                thresholds=label_thresholds,
             )
 
-        preds = results.copy()
-
-        # set these to None
-        preds[confidences < threshold] = len(labels) - 1
-        cm = confusion_matrix(true_categories, preds, labels=np.arange(len(labels)))
-
-        # Log the confusion matrix as an image summary.
-        figure = plot_confusion_matrix(cm, class_names=labels, totals_row=totals_row)
-        out_file = filename.parent / f"{filename.stem}-{round(100*threshold)}%"
-        plt.savefig(out_file.with_suffix(".png"), format="png")
-        np.savez(
-            out_file.with_suffix(".npz"), cm=np.vstack((cm, totals_row)), labels=labels
-        )
+        tracks_file = filename.parent / f"{filename.stem}-tracks.json"
+        logging.info("Saving %s track ids to %s", len(tracks_out), tracks_file)
+        with tracks_file.open("w") as f:
+            json.dump(list(tracks_out.values()), f, indent=1)
 
     @abstractmethod
     def shape(self):
@@ -436,13 +451,15 @@ class Interpreter(ABC):
             logging.info("Skipping track %s", track.id)
             return None
         track_pred = self.track_prediction_from_raw(
-            track.id, prediction_frames, output, masses
+            track.id, prediction_frames, output, masses, regions=track.bounds_history
         )
         track_pred.classify_time = time.time() - start
 
         return track_pred
 
-    def track_prediction_from_raw(self, track_id, prediction_frames, output, masses):
+    def track_prediction_from_raw(
+        self, track_id, prediction_frames, output, masses, regions=None
+    ):
         from classify.trackprediction import TrackPrediction
 
         track_prediction = TrackPrediction(
@@ -452,11 +469,15 @@ class Interpreter(ABC):
             parent_mappings=self.parent_mappings,
             scale_thresholds=self.scale_thresholds,
             thresholds_per_label=self.thresholds_per_label,
+            short_thresholds_per_label=self.short_thresholds_per_label,
+            prediction_weighting=self.prediction_weighting,
+            weight_powers=self.weight_powers,
         )
         track_prediction.classified_track(
             output,
             prediction_frames,
             masses,
+            regions=regions,
         )
         # if (
         #     len(prediction_frames) == 1
@@ -656,16 +677,21 @@ class Interpreter(ABC):
         track_data = {}
         masses = []
         preprocessed = {}
+        used_segments = []
         for segment in segments:
             segment_data = []
             for region in segment.regions:
-
                 if region.frame_number in track_data:
                     cropped_frame = track_data[region.frame_number]
                     if cropped_frame is None:
                         continue
                 else:
+
                     frame = clip.get_frame(region.frame_number)
+                    if frame is None:
+                        logging.warning("Couldnt find frame %s", region.frame_number)
+                        track_data[region.frame_number] = None
+                        continue
                     result = preprocess_frame_v2(
                         frame,
                         self.params.frame_size,
@@ -673,6 +699,7 @@ class Interpreter(ABC):
                         clip.crop_rectangle,
                         enlarge=self.enlarge,
                         new_max=255.0,
+                        thermal_norm=self.params.thermal_norm,
                     )
                     if result is None:
                         track_data[region.frame_number] = None
@@ -680,6 +707,9 @@ class Interpreter(ABC):
                     cropped_frame, _, _ = result
                     track_data[region.frame_number] = cropped_frame
                 segment_data.append(cropped_frame)
+            if len(segment_data) == 0:
+                logging.warn("No frames to predict on")
+                continue
             input_image = preprocess_movement(
                 segment_data,
                 self.params.square_width,
@@ -692,6 +722,8 @@ class Interpreter(ABC):
             if input_image is None:
                 logging.warn("No frames to predict on")
                 continue
+            # only segments with an input, so frames line up with the predictions
+            used_segments.append(segment)
             preprocessed.setdefault("input_image", []).append(input_image)
 
             if self.multi_input:
@@ -706,7 +738,7 @@ class Interpreter(ABC):
                 preprocessed["input_image"] = np.array(preprocessed["input_image"])
                 preprocessed["input_mask"] = np.array(preprocessed["input_mask"])
 
-        return [s.frame_indices for s in segments], preprocessed, masses
+        return [s.frame_indices for s in used_segments], preprocessed, masses
 
     def preprocess_segments(self, clip, track, segments, predict_from_last=None):
         from ml_tools.preprocess import preprocess_frame, preprocess_movement
@@ -1120,3 +1152,209 @@ def plot_confusion_matrix(cm, class_names, title="Confusion Matrix", totals_row=
     plt.ylabel("True label")
     plt.xlabel("Predicted label")
     return figure
+
+
+class Yolo:
+    TYPE = "YOLO"
+
+    def __init__(self, model_name, device="cpu"):
+        # super().__init__(model_name, run_over_network)
+        self.model_file = model_name
+        import math
+
+        self.load_model()
+        self.tta = False
+        self.imgsz = 320
+        self.tiles = False
+        self.iou = 0.55
+        # fraction of a box inside a larger box to suppress it, 0 disables
+        self.overlap = 0.8
+        height = 120
+        width = 160
+
+        import torch
+
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        logging.info("Yolo running under device: %s", self.device)
+        sizes = (
+            sorted(
+                {
+                    max(32, round(self.imgsz * scale / 32) * 32)
+                    for scale in (0.75, 1, 1.25)
+                }
+            )
+            if self.tta
+            else [self.imgsz]
+        )
+        self.views = [
+            (0, 0, width, height, size, flip)
+            for size in sizes
+            for flip in ([False, True] if self.tta else [False])
+        ]
+        if self.tiles and min(width, height) >= 8:
+            tile_w, tile_h = math.ceil(width * 2 / 3), math.ceil(height * 2 / 3)
+            self.views.extend(
+                (x, y, x + tile_w, y + tile_h, self.imgsz, False)
+                for y in (0, height - tile_h)
+                for x in (0, width - tile_w)
+            )
+
+    def version(self):
+        # this should be sufficient for a version
+        return self.date.strftime("%Y%m%d")
+
+    def load_model(self):
+        from ultralytics import YOLO
+        from datetime import datetime
+
+        self.model = YOLO(self.model_file)
+        self.date = datetime.fromisoformat(self.model.ckpt.get("date"))
+
+        self.labels = self.model.names
+
+    def predict(self, thermal):
+        # if self.run_over_network:
+        #     return self.predict_over_network(np.float32(input_x))
+        detections, _, _ = self.predict_frame(thermal)
+        return detections
+
+    def predict_frame(self, thermal):
+        gray = grayscale_pixels(thermal)
+        import numpy as np
+        import math
+
+        rgb = np.repeat(gray[..., None], 3, axis=2)
+        height, width = rgb.shape[:2]
+        boxes = []
+
+        for left, top, right, bottom, size, flip in self.views:
+            crop = rgb[top:bottom, left:right]
+            pixels = np.ascontiguousarray(crop[:, ::-1] if flip else crop)
+            # ndarray input to Ultralytics is BGR. Thermal channels are identical,
+            # but convert explicitly so this is also correct for future RGB images.
+            result = self.model.predict(
+                np.ascontiguousarray(pixels[..., ::-1]),
+                imgsz=size,
+                conf=0.2,
+                iou=self.iou if self.tta or self.tiles else 0.7,
+                augment=False,
+                device=self.device,
+                save=False,
+                verbose=False,
+            )[0]
+            tile = (left, top, right, bottom) != (0, 0, width, height)
+            for xyxy, score, class_id in zip(
+                result.boxes.xyxy.cpu().tolist(),
+                result.boxes.conf.cpu().tolist(),
+                result.boxes.cls.cpu().tolist(),
+            ):
+                x0, y0, x1, y1 = xyxy
+                if flip:
+                    x0, x1 = right - left - x1, right - left - x0
+                # Ignore boxes cut by an internal tile edge; other overlapping
+                # tiles and the full-frame passes provide their complete view.
+                if tile and (
+                    (left > 0 and x0 <= 1)
+                    or (top > 0 and y0 <= 1)
+                    or (right < width and x1 >= right - left - 1)
+                    or (bottom < height and y1 >= bottom - top - 1)
+                ):
+                    continue
+                x0, x1 = max(0, x0 + left), min(width, x1 + left)
+                y0, y1 = max(0, y0 + top), min(height, y1 + top)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                class_id = int(class_id)
+                boxes.append(
+                    dict(
+                        kind="yolo",
+                        label=result.names[class_id],
+                        class_id=class_id,
+                        confidence=score,
+                        x=x0,
+                        y=y0,
+                        width=x1 - x0,
+                        height=y1 - y0,
+                    )
+                )
+        raw_count = len(boxes)
+        if self.tta or self.tiles:
+            boxes = merge_detections(boxes, self.iou)
+        # boxes = suppress_inner(boxes, self.overlap)
+        return boxes, len(self.views), raw_count
+
+    def shape(self):
+        return 1, self.input["shape"]
+
+
+def merge_detections(boxes, threshold, keep_differing_classes=False):
+    """Class-aware NMS in original-image coordinates; retain actual model scores."""
+    kept = []
+    for box in sorted(boxes, key=lambda b: b["confidence"], reverse=True):
+        suppress = False
+        for other in kept:
+            if keep_differing_classes and box["class_id"] != other["class_id"]:
+                continue
+            w = max(
+                0,
+                min(box["x"] + box["width"], other["x"] + other["width"])
+                - max(box["x"], other["x"]),
+            )
+            h = max(
+                0,
+                min(box["y"] + box["height"], other["y"] + other["height"])
+                - max(box["y"], other["y"]),
+            )
+            intersection = w * h
+            union = (
+                box["width"] * box["height"]
+                + other["width"] * other["height"]
+                - intersection
+            )
+            if union > 0 and intersection / union > threshold:
+                suppress = True
+                break
+        if not suppress:
+            kept.append(box)
+    return kept
+
+
+def suppress_inner(boxes, overlap=0.8):
+    """Drop boxes mostly contained in a larger box, regardless of class."""
+    if overlap == 0:
+        return list(boxes)
+    kept = []
+    for box in sorted(
+        boxes, key=lambda b: (b["width"] * b["height"], b["confidence"]), reverse=True
+    ):
+        area = box["width"] * box["height"]
+        if area <= 0:
+            continue
+        for outer in kept:
+            w = max(
+                0,
+                min(box["x"] + box["width"], outer["x"] + outer["width"])
+                - max(box["x"], outer["x"]),
+            )
+            h = max(
+                0,
+                min(box["y"] + box["height"], outer["y"] + outer["height"])
+                - max(box["y"], outer["y"]),
+            )
+            if w * h / area >= overlap:
+                break
+        else:
+            kept.append(box)
+    return kept
+
+
+def grayscale_pixels(pixels):
+    import numpy as np
+
+    values = np.asarray(pixels, dtype=np.float32)
+    low, high = float(values.min()), float(values.max())
+    if high == low:
+        return np.zeros(values.shape, dtype=np.uint8)
+    return (
+        np.rint((values - low) * (255.0 / (high - low))).clip(0, 255).astype(np.uint8)
+    )

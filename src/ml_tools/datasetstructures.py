@@ -165,6 +165,7 @@ class TrackHeader:
         # regions that megadetector found nothing in
         self.mega_missed_regions = mega_missed_regions
         self.station_id = station_id
+        self.camera = camera
         self.clip_id = clip_id
         self.source_file = source_file
         self.human_tags = human_tags
@@ -428,6 +429,7 @@ class TrackHeader:
             segment_types=segment_types,
             max_segments=max_segments,
             station_id=self.station_id,
+            camera=self.camera,
             source_file=self.source_file,
             dont_filter=dont_filter,
             skip_ffc=skip_ffc,
@@ -827,11 +829,18 @@ class SegmentHeader(Sample):
         # relative weight of the segment (higher is sampled more often)
         self.weight = np.float16(weight) if weight is not None else None
 
-        self._mass = np.uint16(mass)
+        # sum over the segments frames, uint16 overflows for big animals
+        self._mass = np.uint32(mass)
         self.camera = camera
         self._source_file = source_file
         self._track_median_mass = track_median_mass
-        self._bin_id = self.station_id
+        # bin by station, otherwise every clip without a station shares one bin and
+        # ends up in the same dataset. camera is the device_id, prefixed so it can't
+        # clash with a station id
+        if self.station_id is None:
+            self._bin_id = f"device-{self.camera}"
+        else:
+            self._bin_id = self.station_id
         self.upsampled = False
 
     @property
@@ -1052,7 +1061,9 @@ def get_samples_by_label_urgency(
     elif inference:
         # windows are spread evenly at inference, no random phasing
         stride_offset = 0
-    if label in MODERATE_RARE_LABELS or label in CRITICALLY_RARE_LABELS:
+    if not inference and (
+        label in MODERATE_RARE_LABELS or label in CRITICALLY_RARE_LABELS
+    ):
         # no point repeating the same image even if we want more samples
         # taking 25 samples per frame want maybe 1/3 (3 frames) second difference between images
         if label in MODERATE_RARE_LABELS:
@@ -1072,12 +1083,9 @@ def get_segment_indices(
     chunks,
     chunk_size,
     frame_indices,
+    frame_numbers,
     rng,
-    start_frame,
     regions,
-    mass_history,
-    last_index,
-    frame_to_closest_valid,
     short_track,
     vel_x,
     vel_y,
@@ -1093,6 +1101,9 @@ def get_segment_indices(
     frame_num = 0
     region_index = None
     start = window_start
+    # highest unused frame, used frames are -1. Only changes when that frame is
+    # chosen, which is always the last chunk, so it is safe to calculate once
+    last_frame = max(frame_indices)
     # pass in velocities and for short clips can dynamically set chink size such that velocity meets the threshold or is chunk_size apart
     for chunk in range(chunks):
         if short_track and chunk > 0 and region_index is not None:
@@ -1124,41 +1135,19 @@ def get_segment_indices(
                 # logging.info("previous end was %s Diff from %s to %s ",end, start, frame_num)
                 # start = max(start, frame_num + 2)
         end = start + int(chunk_size) - 1
-        valid_frames = []
-        prev_f = None
-        if start in frame_to_closest_valid:
-            start_index = frame_to_closest_valid[start]
-        elif last_index is not None:
-            start_index = last_index
-        else:
-            start_index = 0
+        # frame_numbers is sorted and never changes, so the regions in this window
+        # are the index range [start_index, end_index), minus any already used
+        start_index = np.searchsorted(frame_numbers, start, side="left")
         if start_index >= len(frame_indices):
             break
-        skipped = 0
-        for i, f in enumerate(frame_indices[start_index:]):
-            last_index = i + start_index
-            while prev_f is not None and f - prev_f > 1:
-                prev_f += 1
-                frame_to_closest_valid[prev_f] = last_index
-            frame_to_closest_valid[f] = last_index
+        end_index = np.searchsorted(frame_numbers, end, side="right")
+        valid_indices = [
+            i for i in range(start_index, end_index) if frame_indices[i] != -1
+        ]
+        # last chunk if no unused frames remain after this window, used frames are -1
+        last_chunk = last_frame <= end
 
-            if f == -1:
-                skipped += 1
-            elif f >= start and f <= end:
-                valid_frames.append(f)
-                prev_f = f
-            if f >= end:
-                break
-        if start not in frame_to_closest_valid:
-            last_chunk = True
-        else:
-            reamining_frames = len(frame_indices) - frame_to_closest_valid[start]
-            last_chunk = (
-                reamining_frames <= chunk_size
-                and len(valid_frames) + skipped == reamining_frames
-            )
-
-        if len(valid_frames) == 0:
+        if len(valid_indices) == 0:
             if last_chunk:
                 break
 
@@ -1170,30 +1159,29 @@ def get_segment_indices(
 
         else:
             if last_chunk:
-                offset = len(valid_frames) - 1
+                offset = len(valid_indices) - 1
             elif inference:
                 # no augmentation at inference, pick a fixed frame so results are repeatable
-                offset = len(valid_frames) // 2
+                offset = len(valid_indices) // 2
             else:
-                offset = rng.integers(low=0, high=len(valid_frames))
-        frame_num = valid_frames[offset]
-        frame_indices[frame_to_closest_valid[frame_num]] = -1
+                offset = rng.integers(low=0, high=len(valid_indices))
+        # regions line up with frame_indices
+        region_index = valid_indices[offset]
+        frame_num = frame_indices[region_index]
+        frame_indices[region_index] = -1
         assert frame_num not in frame_indices
         segment_frames.append(frame_num)
-        region_index = frame_num - start_frame
         seg_regions.append(regions[region_index])
         assert seg_regions[-1].frame_number == frame_num
-        mass += mass_history[frame_num - start_frame]
+        mass += regions[region_index].mass
         if last_chunk:
             break
-    return segment_frames, seg_regions, mass, last_index, stopped_early
+    return segment_frames, seg_regions, mass, stopped_early
 
 
 def random_sections(
     label,
-    frame_indices,
     regions,
-    mass_history,
     start_frame,
     source_file,
     clip_id,
@@ -1218,8 +1206,11 @@ def random_sections(
     # number that rouunds chunk size to 4, roughly 11 seconds
     chunk_size = int(max_window_frames / 25)
 
-    num_frames = frame_indices[-1] - frame_indices[0] + 1
-    frame_indices = list(frame_indices.copy())
+    # regions are the valid regions to sample from, they may skip frames
+    # frame_indices lines up with regions and tracks which frames are still
+    # available, get_segment_indices sets chosen frames to -1
+    frame_indices = [r.frame_number for r in regions]
+    num_frames = regions[-1].frame_number - regions[0].frame_number + 1
     samples, num_windows, stride_offset = get_samples_by_label_urgency(
         label,
         num_frames,
@@ -1244,7 +1235,6 @@ def random_sections(
     # chunk_size = window_frames / chunks
     # try to get an extra sample if its short
     num_frames_sampled = max(1, window_frames / chunk_size)
-
     if (
         inference
         and num_frames_sampled < 2
@@ -1294,8 +1284,9 @@ def random_sections(
         chosen_windows = np.asarray(windows)
 
     segments = []
-    frame_to_closest_valid = {}
-    last_index = None
+    # sorted frame numbers to search for each window's regions, unlike
+    # frame_indices this is never changed
+    frame_numbers = np.array(frame_indices)
     centre_x = np.float32([r.centroid[0] for r in regions])
     centre_y = np.float32([r.centroid[1] for r in regions])
 
@@ -1303,27 +1294,22 @@ def random_sections(
 
     vel_y = centre_y[1:] - centre_y[:-1]
 
-    chosen_windows = chosen_windows + frame_indices[0]
+    chosen_windows = chosen_windows + regions[0].frame_number
     # probably having the extra windows in here is redundant now as we dont care if we skip a bunch of frames
     # and accept segmetns with a small number of frames
     for window_start in chosen_windows:
-        segment_frames, seg_regions, mass, last_index, stopped_early = (
-            get_segment_indices(
-                window_start,
-                chunks,
-                chunk_size,
-                frame_indices,
-                rng,
-                start_frame,
-                regions,
-                mass_history,
-                last_index,
-                frame_to_closest_valid,
-                num_frames < max_window_frames,
-                vel_x,
-                vel_y,
-                inference=inference,
-            )
+        segment_frames, seg_regions, mass, stopped_early = get_segment_indices(
+            window_start,
+            chunks,
+            chunk_size,
+            frame_indices,
+            frame_numbers,
+            rng,
+            regions,
+            num_frames < max_window_frames,
+            vel_x,
+            vel_y,
+            inference=inference,
         )
         if (
             min_segments is not None
@@ -1337,7 +1323,7 @@ def random_sections(
             clip_id,
             track_id,
             start_frame=start_frame,
-            mass=mass / len(segment_frames),
+            mass=mass,
             label=label,
             regions=seg_regions,
             frame_indices=segment_frames,
@@ -1401,8 +1387,8 @@ def get_segments(
     filtered_stats = {"segment_mass": 0, "too short": 0}
     has_no_mass = np.sum(mass_history) == 0
     # Filter out frames bused of ffc, blank and mass
-    frame_indices = [
-        region.frame_number
+    valid_regions = [
+        region
         for region in regions
         if (has_no_mass or region.mass > 0)
         and (
@@ -1416,22 +1402,35 @@ def get_segments(
         and ((has_no_mass or frame_min_mass is None) or region.mass >= frame_min_mass)
         and (region.width < 158 or region.height < 118)  # dont want full size regions
     ]
-
     # this is checking that frames for an animal haven't been predicted as FP by the random forest model
     if fp_frames is not None and label not in FP_LABELS:
-        frame_indices = [f for f in frame_indices if f not in fp_frames]
+        valid_regions = [r for r in valid_regions if r.frame_number not in fp_frames]
 
     # regions may include extra frames beyond from_last (see Track.get_segments'
     # available_frames) purely so blank/invalid frames can be filtered out above
     # while still returning from_last valid ones
     if from_last is not None:
-        frame_indices = frame_indices[-from_last:]
+        valid_regions = valid_regions[-from_last:]
 
-    if len(frame_indices) == 0:
+    if len(valid_regions) == 0:
         logging.warn("Nothing to load for %s - %s", clip_id, track_id)
         return [], filtered_stats
 
-    frame_indices = np.array(frame_indices)
+    # valid_regions, valid_frames and valid_mass line up index for index, so
+    # they work even if regions has gaps (e.g. yolo positions)
+    valid_frames = np.array([r.frame_number for r in valid_regions])
+    valid_mass = np.uint16([r.mass for r in valid_regions])
+    frame_indices = valid_frames.copy()
+
+    if any(t != SegmentType.RANDOM_SECTIONS for t in segment_types):
+        # every other segment type indexes regions by frame_number - start_frame
+        if regions[0].frame_number != start_frame or regions[
+            -1
+        ].frame_number - start_frame + 1 != len(regions):
+            raise ValueError(
+                f"{clip_id}-{track_id} regions are not one per frame, only "
+                "RANDOM_SECTIONS supports tracks with missing frames"
+            )
 
     for segment_type in segment_types:
         s_min_mass = segment_min_mass
@@ -1441,7 +1440,7 @@ def get_segments(
         if s_min_mass is not None:
             s_min_mass = min(
                 s_min_mass,
-                np.median(mass_history[frame_indices - start_frame]),
+                np.median(valid_mass),
             )
         else:
             s_min_mass = 1
@@ -1527,9 +1526,7 @@ def get_segments(
             if segment_type == SegmentType.RANDOM_SECTIONS:
                 new_segments = random_sections(
                     label,
-                    frame_indices,
-                    regions,
-                    mass_history,
+                    valid_regions,
                     start_frame,
                     source_file,
                     clip_id,

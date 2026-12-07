@@ -23,6 +23,7 @@ from typing import Any
 from .defaultconfig import (
     DefaultConfig,
     deep_copy_map_if_key_not_exist,
+    non_default_values,
 )
 from .trackingmotionconfig import TrackingMotionConfig
 from track.track import RegionTracker
@@ -63,6 +64,7 @@ class TrackingConfig(DefaultConfig):
     # filter regions out by mass and variance before matching to a track
     filter_regions_pre_match: Any
     min_hist_diff: Any
+    model: Any
 
     @classmethod
     def load(cls, tracking):
@@ -113,6 +115,7 @@ class TrackingConfig(DefaultConfig):
             max_mass_std_percent=tracking["max_mass_std_percent"],
             filter_regions_pre_match=tracking["filter_regions_pre_match"],
             min_hist_diff=tracking["min_hist_diff"],
+            model=tracking["model"],
         )
 
     @classmethod
@@ -167,6 +170,7 @@ class TrackingConfig(DefaultConfig):
             },
             filter_regions_pre_match=True,
             min_hist_diff=None,
+            model=None,
         )
         return default_tracking
 
@@ -175,6 +179,10 @@ class TrackingConfig(DefaultConfig):
 
     def as_dict(self):
         return asdict(self)
+
+    def non_default_dict(self):
+        """Only the settings that differ from get_defaults"""
+        return non_default_values(self.as_dict(), self.get_defaults().as_dict())
 
     def rescale(self, scale):
         # adjust numbers if we rescale frame sizes

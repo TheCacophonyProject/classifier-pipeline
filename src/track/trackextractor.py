@@ -116,6 +116,7 @@ def extract_file(
     to_stdout=False,
     max_frames=None,
     save_meta=True,
+    model=None,
 ):
 
     filename = Path(filename)
@@ -136,29 +137,16 @@ def extract_file(
             cache_to_disk,
             verbose=config.verbose,
             max_frames=max_frames,
+            model=model,
         )
         logging.info("Using cptv extractor")
 
     else:
-        from track.irtrackextractor import IRTrackExtractor
-
-        track_extractor = IRTrackExtractor(
-            config.tracking,
-            cache_to_disk,
-            verbose=config.verbose,
-            keep_frames=True,
-            # False if previewer is None else True,
-            tracking_alg="subsense",
-        )
-
-        logging.info("Using ir extractor")
+        raise Exception("Unknown extension {} for {}".format(extension, filename))
     from track.clip import Clip
 
     clip = Clip(track_extractor.config, filename)
-    if extension == ".cptv":
-        clip.frames_per_second = 9
-    else:
-        clip.frames_per_second = 10
+    clip.frames_per_second = 9
     existing_metadata = None
     if filename.with_suffix(".txt").exists():
         from ml_tools.tools import load_clip_metadata
@@ -235,7 +223,8 @@ def get_metadata(
     metadata["tracking_time"] = round(track_extractor.tracking_time, 1)
     metadata["algorithm"] = {}
     metadata["algorithm"]["tracker_version"] = track_extractor.tracker_version
-    metadata["algorithm"]["tracker_config"] = track_extractor.config.as_dict()
+    # only what differs from the defaults of this tracker_version
+    metadata["algorithm"]["tracker_config"] = track_extractor.config.non_default_dict()
     if existing_metadata is not None:
         # merge new metadata with old, think tracks is all that should be removed first
         if "tracks" in existing_metadata:
