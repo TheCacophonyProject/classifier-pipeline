@@ -14,7 +14,7 @@ from .processor import Processor
 from ml_tools.logs import init_logging
 from . import beacon
 
-from piclassifier.attiny import set_recording_state
+from piclassifier.attiny import clear_stale_recording_state, set_recording_state
 from pathlib import Path
 from functools import partial
 from piclassifier import utils
@@ -84,7 +84,8 @@ def run_classifier(
 
 
 predictions = None
-use_low_power_mode = False
+# the PiClassifier in this process, for on_recording_stopping
+pi_classifier_instance = None
 
 
 class PiClassifier(Processor):
@@ -117,6 +118,7 @@ class PiClassifier(Processor):
         classify,
         preview_type=None,
         seed=None,
+        parsing_file_only=False,
     ):
         self.parsing_file = False
         self.initialised = False
@@ -165,13 +167,18 @@ class PiClassifier(Processor):
         self.max_keep_frames = None if preview_type else 0
         self.track_extractor = None
         self.use_low_power_mode = thermal_config.recorder.use_low_power_mode
-        global use_lower_power_mode
-        use_low_power_mode = self.use_low_power_mode
-        if not use_low_power_mode:
-            # clear state, retrying as tc2-agent holds the I2C bus while it resets the RP2040
-            # at start up (the RP2040 clears a stale flag itself when it starts, so this
-            # isn't essential)
-            set_recording_state(False, attempts=4)
+        # The ATtiny's recording flag stops tc2-agent/the RP2040 firmware being restarted while a
+        # recording is in progress, so only a classifier making live recordings may touch it. In
+        # low power, and in medium power (which is only used in low power mode), the RP2040
+        # makes the recordings and owns the flag. Parsing a file (e.g. one handed over from medium
+        # power) isn't a live recording either, whatever the config says by then.
+        self.manages_recording_flag = (
+            not self.use_low_power_mode and not parsing_file_only
+        )
+        global pi_classifier_instance
+        pi_classifier_instance = self
+        if self.manages_recording_flag:
+            clear_stale_recording_state()
 
         self.max_keep_frames = 25
         self.max_pred_frames = None
@@ -217,6 +224,15 @@ class PiClassifier(Processor):
         if self.classify and self.initialised:
             return self.classifier_ready(0)
         return self.initialised
+
+    def set_recording_flag(self, is_recording):
+        if not self.manages_recording_flag:
+            return
+        # A file parsed through the dbus ParseFile call isn't a live recording either. Always
+        # clear though: parse_file stops a live recording after setting parsing_file.
+        if is_recording and self.parsing_file:
+            return
+        set_recording_state(is_recording)
 
     def is_parsing_file(self):
         return self.headers.source if self.parsing_file else None
@@ -1075,8 +1091,8 @@ class PiClassifier(Processor):
                     time.time(),
                     motion_config=self.motion_detector.config,
                 )
-                if self.recording and not self.use_low_power_mode:
-                    set_recording_state(True)
+                if self.recording:
+                    self.set_recording_flag(True)
         if (
             not self.recorder.recording
             and self.motion_detector.movement_detected
@@ -1105,8 +1121,7 @@ class PiClassifier(Processor):
                         received_at,
                         True,
                     )
-                if not self.use_low_power_mode:
-                    set_recording_state(True)
+                self.set_recording_flag(True)
 
                 if self.bluetooth_beacons:
                     beacon.recording()
@@ -1325,9 +1340,8 @@ def on_recording_stopping(
 ):
     from ml_tools.tools import CustomJSONEncoder
 
-    global use_low_power_mode
-    if not use_low_power_mode:
-        set_recording_state(False)
+    if pi_classifier_instance is not None:
+        pi_classifier_instance.set_recording_flag(False)
     if "-snap" in filename.stem:
         return
 

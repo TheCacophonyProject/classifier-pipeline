@@ -2,27 +2,54 @@ import dbus
 import logging
 import time
 import binascii
+import threading
 from dbus.mainloop.glib import DBusGMainLoop
 
 DBUS_NAME = "org.cacophony.i2c"
 DBUS_PATH = "/org/cacophony/i2c"
 
 
-def set_recording_state(is_recording, attempts=1, retry_delay=1.0):
+# Each update is a read-modify-write of the state register, so they're serialised. This also
+# orders the background startup clear against a recording starting, see clear_stale_recording_state.
+_state_lock = threading.Lock()
+_recording_started = threading.Event()
+
+
+def set_recording_state(is_recording):
     """Sets or clears the recording flag in the ATtiny's tc2-agent state register, which the
     RP2040 and tc2-agent read to know if it's safe to restart the RP2040.
 
-    Tries up to `attempts` times, `retry_delay` seconds apart. The I2C service refuses with
-    BusyTimeout while the bus is held, which it is for a few seconds around tc2-agent
-    resetting the RP2040 at start up. Callers in the middle of processing frames keep to
-    one attempt, as waiting would stall them.
+    Only one attempt, as callers are in the middle of processing frames and waiting would
+    stall them.
     """
-    for attempt in range(1, attempts + 1):
-        if _set_recording_state(is_recording):
-            return True
-        if attempt < attempts:
-            time.sleep(retry_delay)
-    return False
+    with _state_lock:
+        if is_recording:
+            _recording_started.set()
+        return _set_recording_state(is_recording)
+
+
+def clear_stale_recording_state(attempts=4, retry_delay=1.0):
+    """Clears a recording flag left set by a previous run, in a background thread.
+
+    Retries up to `attempts` times, `retry_delay` seconds apart: the I2C service refuses with
+    BusyTimeout while the bus is held, which it is for a few seconds around tc2-agent
+    resetting the RP2040 at start up. Done in the background so that startup, and the first
+    frames, aren't held up by it. Gives up once a recording has started, so it can never clear
+    the flag that recording set. Not essential, as the RP2040 clears a stale flag itself when
+    it starts.
+    """
+
+    def clear():
+        for attempt in range(1, attempts + 1):
+            with _state_lock:
+                if _recording_started.is_set():
+                    return
+                if _set_recording_state(False):
+                    return
+            if attempt < attempts:
+                time.sleep(retry_delay)
+
+    threading.Thread(target=clear, name="clear-recording-state", daemon=True).start()
 
 
 def _set_recording_state(is_recording):

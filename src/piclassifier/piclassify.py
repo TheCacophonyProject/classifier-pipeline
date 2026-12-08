@@ -14,7 +14,7 @@ from threading import Thread, Event
 from config.config import Config
 from config.thermalconfig import ThermalConfig
 from .headerinfo import HeaderInfo
-from ml_tools.logs import init_logging
+from ml_tools.logs import fix_std_streams_after_fork, init_logging
 from .eventreporter import log_event
 from piclassifier.monitorconfig import monitor_file
 from pathlib import Path
@@ -75,6 +75,8 @@ def parse_args():
 
 # Links to socket and continuously waits for 1 connection
 def main(parse_file=None):
+    # the processor is forked while other threads may be logging
+    fix_std_streams_after_fork()
     init_logging()
     args = parse_args()
     if parse_file:
@@ -132,11 +134,9 @@ def main(parse_file=None):
     )
     processor.start()
 
-    # Fork the services before starting the snapshot and watchdog threads. A lock another thread
-    # holds at the fork (e.g. stderr's, while it logs) is copied into the child still held, and as
-    # that thread doesn't exist in the child, nothing releases it: the child hangs on its first log
-    # line. Seen as a model server that started but never responded, so nothing was classified.
-    # In postprocess mode only, could possibly start up the classifier only when a file for postprocessing
+    # The services are spawned (see extraservices), so unlike the forked processor they're safe to
+    # start at any point. In postprocess mode only, could possibly start up the classifier only
+    # when a file for postprocessing
     if (
         thermal_config.base_motion.run_classifier
         or thermal_config.base_motion.postprocess
@@ -216,7 +216,7 @@ def main(parse_file=None):
     else:
         wait_for_shutdown()
 
-    if processor.is_alive:
+    if processor.is_alive():
         logging.info("Stopping processor because restart was pending")
         process_queue.put(STOP_SIGNAL)
         # give it time to clean up, seems to take a while if classifier is running
@@ -281,17 +281,19 @@ def parse_cptv(file, config, thermal_config, preview_type, fps, seed, postproces
         headers,
         thermal_config.base_motion.run_classifier,
         preview_type,
+        parsing_file_only=True,
     )
     postprocess_process = None
     if postprocess:
         logging.info("Running post processing")
-        import multiprocessing
+        from .extraservices import spawn_context
 
         # set once the file is parsed so postprocess exits after processing it
         # TODO race: postprocess starts watching only after its slow imports, so a short
         # file can be written before then, and only_new_files skips the startup scan,
         # so it exits without processing it. Could rescan for files newer than now on exit_event
-        exit_event = multiprocessing.Event()
+        # from the spawn context, as postprocess is spawned and can't use a forked context's lock
+        exit_event = spawn_context.Event()
         postprocess_process = run_postprocess(
             only_new_files=True, exit_event=exit_event
         )
@@ -549,7 +551,7 @@ def handle_connection(
         logging.error("Error handling connection", exc_info=True)
     finally:
         ready_to_record = False
-        if processor.is_alive:
+        if processor.is_alive():
             logging.info(
                 "Stopping processor because there was an issue in frame handling"
             )

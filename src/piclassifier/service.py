@@ -285,10 +285,13 @@ class Service(dbus.service.Object):
 BUS_RETRY_SECONDS = 120
 
 
-def connect_to_system_bus(main_loop_class):
+def connect_to_system_bus(main_loop_class, should_stop=None):
+    """Returns None if should_stop() becomes true while waiting for the bus."""
     give_up = time.time() + BUS_RETRY_SECONDS
     logged = False
     while True:
+        if should_stop is not None and should_stop():
+            return None
         try:
             # private=True: otherwise, if this process already has a shared system bus
             # connection (made earlier, or inherited over a fork), it's returned as is and
@@ -377,10 +380,21 @@ class DbusService:
     ):
         from dbus.mainloop.glib import DBusGMainLoop
 
+        session_bus = None
         try:
-            session_bus = connect_to_system_bus(DBusGMainLoop)
+            # quit() can be called while waiting for the bus, which sets service to None
+            session_bus = connect_to_system_bus(
+                DBusGMainLoop, should_stop=lambda: self.service is None
+            )
+            service = self.service
+            if session_bus is None or service is None:
+                logging.info("Dbus service quit before it started")
+                self.started = True
+                if session_bus is not None:
+                    session_bus.close()
+                return
             name = dbus.service.BusName(DBUS_NAME, session_bus)
-            self.service.start_service(session_bus)
+            service.start_service(session_bus)
             self.registered = True
             self.started = True
             self.loop.run()

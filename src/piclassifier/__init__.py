@@ -1,6 +1,10 @@
 def pi_classify():
     from config.thermalconfig import ThermalConfig
     from mediumpower.wakehold import release_wake_hold
+    from ml_tools.logs import fix_std_streams_after_fork
+
+    # medium power and the classifier both fork while other threads may be logging
+    fix_std_streams_after_fork()
 
     thermal_config = ThermalConfig.load_from_file()
     parse_file = None

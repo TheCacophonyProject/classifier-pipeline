@@ -1,10 +1,9 @@
+import ctypes
 import logging
 import os
 import sys
 
-# A forked child's old sys.stdout/stderr, kept so they're never freed: freeing a stream flushes
-# it, which needs its lock, and that lock may still be held from the fork, so the child would hang.
-_replaced_streams = []
+_fork_fix_installed = False
 
 
 def _fresh_std_streams_after_fork():
@@ -27,7 +26,11 @@ def _fresh_std_streams_after_fork():
             )
         except Exception:
             continue
-        _replaced_streams.append(old)
+        # Leak a reference so the old stream is never freed, even at interpreter shutdown:
+        # freeing it flushes it, which needs its lock, and that lock may still be held from the
+        # fork, so the child would hang (or abort) on exit. Anything it had buffered was the
+        # parent's, which the parent writes itself.
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(old))
         setattr(sys, name, new)
         for ref in list(logging._handlerList):
             handler = ref()
@@ -35,7 +38,14 @@ def _fresh_std_streams_after_fork():
                 handler.stream = new
 
 
-os.register_at_fork(after_in_child=_fresh_std_streams_after_fork)
+def fix_std_streams_after_fork():
+    """Opt in to replacing stdout/stderr in children forked from this process, for the long
+    running pi services that fork while other threads may be logging."""
+    global _fork_fix_installed
+    if _fork_fix_installed:
+        return
+    _fork_fix_installed = True
+    os.register_at_fork(after_in_child=_fresh_std_streams_after_fork)
 
 
 def init_logging(name=None, timestamps=False):
