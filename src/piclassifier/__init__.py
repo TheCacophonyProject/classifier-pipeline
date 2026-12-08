@@ -1,5 +1,6 @@
 def pi_classify():
     from config.thermalconfig import ThermalConfig
+    from mediumpower.wakehold import release_wake_hold
 
     thermal_config = ThermalConfig.load_from_file()
     parse_file = None
@@ -10,9 +11,15 @@ def pi_classify():
     ):
         from mediumpower.mediumpower import main
 
-        parse_file, restart_pending = main(thermal_config)
+        try:
+            parse_file, restart_pending = main(thermal_config)
+        finally:
+            release_wake_hold("left medium power")
         if not parse_file and restart_pending:
             return
+    else:
+        # The hold only checks the config, so it's on when outside the recording window too.
+        release_wake_hold("not in medium power")
 
     from piclassifier.piclassify import main
 
