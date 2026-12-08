@@ -1,7 +1,12 @@
 import logging
-from multiprocessing import Process
+import multiprocessing
 
 from piclassifier import utils
+
+# Spawned, not forked: the watchdog thread restarts services while other threads run, and a
+# forked child gets any lock one of them holds (e.g. stderr's, while it logs) still held, with
+# no thread to release it, so it hangs on its first log line. A spawned child holds no locks.
+_ctx = multiprocessing.get_context("spawn")
 
 
 # saves import in main process
@@ -16,7 +21,7 @@ def _postprocess_main(parse_incomplete, only_new_files, exit_event):
 
 
 def run_postprocess(parse_incomplete=True, only_new_files=False, exit_event=None):
-    p_processor = Process(
+    p_processor = _ctx.Process(
         target=_postprocess_main,
         args=(
             parse_incomplete,
@@ -35,7 +40,7 @@ def _classifier_main():
 
 
 def run_classifier():
-    p_processor = Process(
+    p_processor = _ctx.Process(
         target=_classifier_main,
         args=(),
     )
@@ -47,8 +52,13 @@ def start_service(start_fn):
     return {"process": start_fn(), "start_fn": start_fn}
 
 
+# Checking is just is_alive() on each service, so check often: until a dead service is
+# restarted nothing is classified.
+WATCH_INTERVAL_SECONDS = 10
+
+
 def watch_services(services, stop_event):
-    while not stop_event.wait(5 * 60):
+    while not stop_event.wait(WATCH_INTERVAL_SECONDS):
         for service in services:
             process = service["process"]
             if not process.is_alive():
