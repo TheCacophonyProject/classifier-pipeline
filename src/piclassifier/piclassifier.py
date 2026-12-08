@@ -168,8 +168,10 @@ class PiClassifier(Processor):
         global use_lower_power_mode
         use_low_power_mode = self.use_low_power_mode
         if not use_low_power_mode:
-            # clear state
-            set_recording_state(False)
+            # clear state, retrying as tc2-agent holds the I2C bus while it resets the RP2040
+            # at start up (the RP2040 clears a stale flag itself when it starts, so this
+            # isn't essential)
+            set_recording_state(False, attempts=4)
 
         self.max_keep_frames = 25
         self.max_pred_frames = None
