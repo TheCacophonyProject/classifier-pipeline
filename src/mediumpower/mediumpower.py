@@ -867,10 +867,10 @@ def _predict_and_apply(
             )
     except Exception:
         logging.error("Could not predict", exc_info=True)
-    else:
-        release_wake_hold("first prediction")
     finally:
         predicting_track_id = None
+        # whether it worked or not, there's nothing more to wait for
+        release_wake_hold("first prediction")
 
 
 classifier = None
@@ -1011,7 +1011,9 @@ def run_classifier(frame_queue, parse_send, classify):
 
                 if isinstance(message, str):
                     if message in [CLEAR_SIGNAL, ABORT_SIGNAL]:
-                        release_wake_hold("recording ended")
+                        if predicting_track_id is None:
+                            # else the prediction running now releases it when it's done
+                            release_wake_hold("recording ended without a prediction")
                         rec_sent = False
                         logging.info(
                             "PiClassifier received clear signal will start a new clip"
