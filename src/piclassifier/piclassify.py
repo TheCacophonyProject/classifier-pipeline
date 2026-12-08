@@ -132,6 +132,19 @@ def main(parse_file=None):
     )
     processor.start()
 
+    # Fork the services before starting the snapshot and watchdog threads. A lock another thread
+    # holds at the fork (e.g. stderr's, while it logs) is copied into the child still held, and as
+    # that thread doesn't exist in the child, nothing releases it: the child hangs on its first log
+    # line. Seen as a model server that started but never responded, so nothing was classified.
+    # In postprocess mode only, could possibly start up the classifier only when a file for postprocessing
+    if (
+        thermal_config.base_motion.run_classifier
+        or thermal_config.base_motion.postprocess
+    ):
+        other_services.append(start_service(run_classifier))
+    if thermal_config.base_motion.postprocess:
+        other_services.append(start_service(run_postprocess))
+
     # get a cloned window so we dont update it
     if not thermal_config.recorder.use_low_power_mode:
         snapshot_thread = Thread(
@@ -150,14 +163,6 @@ def main(parse_file=None):
         if os.path.exists(SOCKET_NAME):
             raise
     logging.info("running as thermal")
-    # In postprocess mode only, could possibly start up the classifier only when a file for postprocessing
-    if (
-        thermal_config.base_motion.run_classifier
-        or thermal_config.base_motion.postprocess
-    ):
-        other_services.append(start_service(run_classifier))
-    if thermal_config.base_motion.postprocess:
-        other_services.append(start_service(run_postprocess))
 
     watchdog_stop = Event()
     watchdog_thread = Thread(
