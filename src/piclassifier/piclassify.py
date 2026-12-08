@@ -74,17 +74,17 @@ def parse_args():
 
 
 # Links to socket and continuously waits for 1 connection
-def main(thermal_config=None, parse_file=None):
+def main(parse_file=None):
     init_logging()
     args = parse_args()
     if parse_file:
         args.file = parse_file
     config = Config.load_from_file(args.config_file)
-    if thermal_config is None or args.thermal_config_file is not None:
-        thermal_config = ThermalConfig.load_from_file(args.thermal_config_file)
+    thermal_config_file = args.thermal_config_file or ThermalConfig.find_config()
 
     other_services = []
     if args.file:
+        thermal_config = ThermalConfig.load_from_file(thermal_config_file)
         if (
             thermal_config.base_motion.run_classifier
             or thermal_config.base_motion.postprocess
@@ -116,8 +116,14 @@ def main(thermal_config=None, parse_file=None):
     process_queue = Queue()
     response_queue = Queue()
 
-    # must be before any processes are started, see monitor_file
-    monitor_thread = monitor_file(file_changed, thermal_config.config_file)
+    # must be before any processes are started, see monitor_file, and before loading the
+    # config so that any change made after loading it is seen
+    monitor_thread = monitor_file(file_changed, thermal_config_file)
+    thermal_config = ThermalConfig.load_from_file(thermal_config_file)
+    if restart_pending:
+        # changed while loading, so what was loaded may be out of date
+        logging.info("Config changed while loading it, restarting")
+        return
 
     # TODO this will break things if we ever have different resolution or FPS
     headers = default_headers()

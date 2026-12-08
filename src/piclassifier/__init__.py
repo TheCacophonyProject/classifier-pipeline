@@ -16,7 +16,7 @@ def pi_classify():
 
     from piclassifier.piclassify import main
 
-    main(thermal_config, parse_file=parse_file)
+    main(parse_file=parse_file)
 
 
 def serve_model():
