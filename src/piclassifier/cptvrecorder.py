@@ -1,12 +1,16 @@
 from datetime import datetime
 import logging
+import sys
 import yaml
 
 from datetime import timedelta
 from piclassifier.recorder import Recorder
 from ml_tools.logs import init_logging
 from multiprocessing import Process
-from .eventreporter import log_event
+
+# Imported here rather than in record(), so it's always loaded before the recorder is forked: a
+# child forked while another thread is importing it would inherit that module's import lock held.
+from cptv import CPTVWriter, Frame
 
 CPTV_EXT = ".cptv"
 
@@ -73,9 +77,8 @@ def record(
 ):
     init_logging()
     frames = 0
+    failed = False
     try:
-        from cptv import CPTVWriter, Frame
-
         logging.info("%s Recorder %s started", name, filename.resolve())
         f = open(filename, "wb")
         writer = CPTVWriter(f)
@@ -122,7 +125,9 @@ def record(
 
     except Exception as ex:
         logging.error("%s Error Recording %s", name, filename.resolve(), exc_info=True)
-        log_event("error-recording", ex)
+        # No dbus here, the parent logs the event when it sees the exit code: this process is
+        # forked while the parent's dbus service thread may hold libdbus's locks.
+        failed = True
         try:
             writer.close()
         except:
@@ -131,3 +136,5 @@ def record(
         if not f.closed:
             f.close()
     logging.info("%s Recorder %s Written %s", name, filename.resolve(), frames)
+    if failed:
+        sys.exit(1)

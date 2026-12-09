@@ -98,10 +98,22 @@ class Recorder(ABC):
             )
             self.delete_recording()
 
+    def join_recorder(self):
+        self.frame_q.put(0)
+        self.rec_p.join()
+        exitcode = self.rec_p.exitcode
+        if exitcode:
+            # logged here, not in the recorder process, see record in cptvrecorder
+            from .eventreporter import log_event
+
+            log_event(
+                "error-recording",
+                f"{self.name} recorder for {self.filename} exited with {exitcode}",
+            )
+
     def delete_recording(self):
         if self.recording:
-            self.frame_q.put(0)
-            self.rec_p.join()
+            self.join_recorder()
             self.frame_q = Queue()
             self.rec_p = None
             self.recording = False
@@ -115,8 +127,7 @@ class Recorder(ABC):
 
         # TODO make the join async
         # i dont think this is causing issues but there is no need for it to be synchronous
-        self.frame_q.put(0)
-        self.rec_p.join()
+        self.join_recorder()
         self.recording = False
 
         self.frame_q = Queue()
