@@ -158,7 +158,13 @@ def main(initial_config):
             if monitor_thread is None:
                 watch_config()
         finally:
-            # Clean up the connection
+            # Clean up the connection. shutdown first: forked children (postprocess, the classifier
+            # service) can hold a copy of the socket, and close only drops ours, so tc2-agent wouldn't
+            # see the disconnect
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except:
+                pass
             try:
                 connection.close()
             except:
