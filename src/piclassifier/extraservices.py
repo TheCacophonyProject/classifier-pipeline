@@ -4,10 +4,12 @@ import time
 
 from piclassifier import utils
 
-# Spawned, not forked: the watchdog thread restarts services while other threads run, and a
-# forked child gets any lock one of them holds (e.g. stderr's, while it logs) still held, with
-# no thread to release it, so it hangs on its first log line. A spawned child holds no locks.
-spawn_context = multiprocessing.get_context("spawn")
+# Forked, not spawned: a spawned child re-imports everything in a fresh interpreter, which uses
+# a lot more memory on the pi. Forking while other threads run (the watchdog restarts services)
+# is made safe by at fork handlers for the locks a child could inherit held: stderr's (see
+# fix_std_streams_after_fork) and libdbus's (see eventreporter). Explicit, as from python 3.14
+# the default on linux is forkserver.
+fork_context = multiprocessing.get_context("fork")
 
 
 # saves import in main process
@@ -22,7 +24,7 @@ def _postprocess_main(parse_incomplete, only_new_files, exit_event):
 
 
 def run_postprocess(parse_incomplete=True, only_new_files=False, exit_event=None):
-    p_processor = spawn_context.Process(
+    p_processor = fork_context.Process(
         target=_postprocess_main,
         args=(
             parse_incomplete,
@@ -41,7 +43,7 @@ def _classifier_main():
 
 
 def run_classifier():
-    p_processor = spawn_context.Process(
+    p_processor = fork_context.Process(
         target=_classifier_main,
         args=(),
     )

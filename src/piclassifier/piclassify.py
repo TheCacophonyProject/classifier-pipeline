@@ -134,9 +134,9 @@ def main(parse_file=None):
     )
     processor.start()
 
-    # The services are spawned (see extraservices), so unlike the forked processor they're safe to
-    # start at any point. In postprocess mode only, could possibly start up the classifier only
-    # when a file for postprocessing
+    # The services are safe to start at any point, see fork_context in extraservices. In
+    # postprocess mode only, could possibly start up the classifier only when a file for
+    # postprocessing
     if (
         thermal_config.base_motion.run_classifier
         or thermal_config.base_motion.postprocess
@@ -286,14 +286,13 @@ def parse_cptv(file, config, thermal_config, preview_type, fps, seed, postproces
     postprocess_process = None
     if postprocess:
         logging.info("Running post processing")
-        from .extraservices import spawn_context
+        from .extraservices import fork_context
 
         # set once the file is parsed so postprocess exits after processing it
         # TODO race: postprocess starts watching only after its slow imports, so a short
         # file can be written before then, and only_new_files skips the startup scan,
         # so it exits without processing it. Could rescan for files newer than now on exit_event
-        # from the spawn context, as postprocess is spawned and can't use a forked context's lock
-        exit_event = spawn_context.Event()
+        exit_event = fork_context.Event()
         postprocess_process = run_postprocess(
             only_new_files=True, exit_event=exit_event
         )
