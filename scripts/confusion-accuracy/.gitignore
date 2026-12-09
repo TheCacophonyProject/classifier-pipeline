@@ -1,0 +1,5 @@
+# Generated output and API caches (contain user/account info)
+confusion-*/
+cache/
+.venv/
+__pycache__/

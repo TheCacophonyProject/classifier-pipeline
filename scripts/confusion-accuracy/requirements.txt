@@ -1,0 +1,4 @@
+matplotlib>=3.11.2
+numpy>=2.5.5
+requests>=2.34.2
+tqdm>=4.70.1
