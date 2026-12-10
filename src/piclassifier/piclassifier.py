@@ -119,6 +119,8 @@ class PiClassifier(Processor):
         seed=None,
     ):
         self.parsing_file = False
+        # when parsing a file, record it as a normal (non test) recording so it uploads
+        self.parse_upload = False
         self.initialised = False
         self.seed = seed
         self.constant_recorder = None
@@ -219,7 +221,7 @@ class PiClassifier(Processor):
     def is_parsing_file(self):
         return self.headers.source if self.parsing_file else None
 
-    def parse_file(self, file, fps, seed):
+    def parse_file(self, file, fps, seed, upload=False):
         max_sleep = 30
         slept = 0
         while not self.initialised:
@@ -237,6 +239,7 @@ class PiClassifier(Processor):
         try:
             slept = 0
             self.parsing_file = True
+            self.parse_upload = upload
             self.classifier_ready()
             while self.processing_frame:
                 logging.info("Trying to parse file but processesor is busy")
@@ -274,7 +277,7 @@ class PiClassifier(Processor):
             )
 
             self.update_headers(headers)
-            if not self.recorder.postprocess:
+            if not upload and not self.recorder.postprocess:
                 from .dummyrecorder import DummyRecorder
 
                 self.recorder = DummyRecorder(
@@ -356,6 +359,7 @@ class PiClassifier(Processor):
         self.reset()
         self.update_headers(pre_headers)
 
+        self.parse_upload = False
         self.parsing_file = False
 
     def init_thermal(self):
@@ -1027,7 +1031,7 @@ class PiClassifier(Processor):
             self.motion_detector.temp_thresh,
             time.time(),
             None,
-            test=self.parsing_file,
+            test=self.parsing_file and not self.parse_upload,
         )
         if not started:
             logging.info("Already taking snapshot recording")
@@ -1089,7 +1093,7 @@ class PiClassifier(Processor):
                 self.motion_detector.temp_thresh,
                 received_at,
                 motion_config=self.motion_detector.config,
-                test=self.parsing_file,
+                test=self.parsing_file and not self.parse_upload,
             )
             self.rec_time += time.time() - s_r
             if self.recording:

@@ -893,7 +893,8 @@ def load_model(over_network=False):
 def make_parse_file_callback(parse_send):
     # called from the dbus ParseFile thread in the classifier process, main process
     # picks this up, shuts down medium power and returns the file
-    def parse_file(file, fps, seed):
+    # TODO only the file name is forwarded, fps, seed and upload are dropped
+    def parse_file(file, fps, seed, upload=False):
         logging.info("Parse file %s requested, leaving medium power", file)
         parse_send.send(file)
 

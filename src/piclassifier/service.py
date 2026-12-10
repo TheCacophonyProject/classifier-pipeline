@@ -99,33 +99,17 @@ class Service(dbus.service.Object):
         parsing_file = self.is_parsing_file()
         return parsing_file if parsing_file is not None else ""
 
-    @dbus.service.method(
-        DBUS_NAME,
-        in_signature="sii",
-    )
-    def ParseFile(self, file, fps, seed):
+    # no in_signature so upload can be optional, callers send (s, i, i) or (s, i, i, b)
+    @dbus.service.method(DBUS_NAME)
+    def ParseFile(self, file, fps, seed, upload=False):
         parsing_file = self.is_parsing_file()
         if parsing_file is not None:
             raise ParseFileError(f"Already parsing {parsing_file}")
-        Thread(target=self.parse_file, args=(file, fps, seed), daemon=True).start()
-        return "Parsing file"
-
-    @dbus.service.method(
-        DBUS_NAME,
-        out_signature="b",
-    )
-    def IsReady(self):
-        return self.is_ready()
-
-    @dbus.service.method(
-        DBUS_NAME,
-        in_signature="sii",
-    )
-    def ParseFile(self, file, fps, seed):
-        parsing_file = self.is_parsing_file()
-        if parsing_file is not None:
-            raise ParseFileError(f"Already parsing {parsing_file}")
-        Thread(target=self.parse_file, args=(file, fps, seed), daemon=True).start()
+        Thread(
+            target=self.parse_file,
+            args=(str(file), int(fps), int(seed), bool(upload)),
+            daemon=True,
+        ).start()
         return "Parsing file"
 
     @dbus.service.method(
