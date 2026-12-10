@@ -35,6 +35,7 @@ class CPTVWriter:
         if postprocess:
             out_dir = out_dir / "postprocess"
         self.filebase = out_dir / "temp" / f"{formatted_time}.cptv"
+        self.filebase.parent.mkdir(parents=True, exist_ok=True)
 
         self.f = open(self.filebase, "wb")
 

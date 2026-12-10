@@ -14,7 +14,7 @@ from threading import Thread, Event
 from config.config import Config
 from config.thermalconfig import ThermalConfig
 from .headerinfo import HeaderInfo
-from ml_tools.logs import init_logging
+from ml_tools.logs import fix_std_streams_after_fork, init_logging
 from .eventreporter import log_event
 from piclassifier.monitorconfig import monitor_file
 from pathlib import Path
@@ -74,17 +74,19 @@ def parse_args():
 
 
 # Links to socket and continuously waits for 1 connection
-def main(thermal_config=None, parse_file=None):
+def main(parse_file=None):
+    # the processor is forked while other threads may be logging
+    fix_std_streams_after_fork()
     init_logging()
     args = parse_args()
     if parse_file:
         args.file = parse_file
     config = Config.load_from_file(args.config_file)
-    if thermal_config is None or args.thermal_config_file is not None:
-        thermal_config = ThermalConfig.load_from_file(args.thermal_config_file)
+    thermal_config_file = args.thermal_config_file or ThermalConfig.find_config()
 
     other_services = []
     if args.file:
+        thermal_config = ThermalConfig.load_from_file(thermal_config_file)
         if (
             thermal_config.base_motion.run_classifier
             or thermal_config.base_motion.postprocess
@@ -116,8 +118,14 @@ def main(thermal_config=None, parse_file=None):
     process_queue = Queue()
     response_queue = Queue()
 
-    # must be before any processes are started, see monitor_file
-    monitor_thread = monitor_file(file_changed, thermal_config.config_file)
+    # must be before any processes are started, see monitor_file, and before loading the
+    # config so that any change made after loading it is seen
+    monitor_thread = monitor_file(file_changed, thermal_config_file)
+    thermal_config = ThermalConfig.load_from_file(thermal_config_file)
+    if restart_pending:
+        # changed while loading, so what was loaded may be out of date
+        logging.info("Config changed while loading it, restarting")
+        return
 
     # TODO this will break things if we ever have different resolution or FPS
     headers = default_headers()
@@ -125,6 +133,17 @@ def main(thermal_config=None, parse_file=None):
         process_queue, response_queue, config, thermal_config, headers
     )
     processor.start()
+
+    # The services are safe to start at any point, see fork_context in extraservices. In
+    # postprocess mode only, could possibly start up the classifier only when a file for
+    # postprocessing
+    if (
+        thermal_config.base_motion.run_classifier
+        or thermal_config.base_motion.postprocess
+    ):
+        other_services.append(start_service(run_classifier))
+    if thermal_config.base_motion.postprocess:
+        other_services.append(start_service(run_postprocess))
 
     # get a cloned window so we dont update it
     if not thermal_config.recorder.use_low_power_mode:
@@ -144,14 +163,6 @@ def main(thermal_config=None, parse_file=None):
         if os.path.exists(SOCKET_NAME):
             raise
     logging.info("running as thermal")
-    # In postprocess mode only, could possibly start up the classifier only when a file for postprocessing
-    if (
-        thermal_config.base_motion.run_classifier
-        or thermal_config.base_motion.postprocess
-    ):
-        other_services.append(start_service(run_classifier))
-    if thermal_config.base_motion.postprocess:
-        other_services.append(start_service(run_postprocess))
 
     watchdog_stop = Event()
     watchdog_thread = Thread(
@@ -197,7 +208,13 @@ def main(thermal_config=None, parse_file=None):
                 log_event("camera-disconnected", ex)
                 logging.error("Error with connection", exc_info=True)
             finally:
-                # Clean up the connection
+                # Clean up the connection. shutdown first: forked children (postprocess, the classifier
+                # service) can hold a copy of the socket, and close only drops ours, so tc2-agent wouldn't
+                # see the disconnect
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except:
+                    pass
                 try:
                     connection.close()
                 except:
@@ -205,7 +222,7 @@ def main(thermal_config=None, parse_file=None):
     else:
         wait_for_shutdown()
 
-    if processor.is_alive:
+    if processor.is_alive():
         logging.info("Stopping processor because restart was pending")
         process_queue.put(STOP_SIGNAL)
         # give it time to clean up, seems to take a while if classifier is running
@@ -270,17 +287,18 @@ def parse_cptv(file, config, thermal_config, preview_type, fps, seed, postproces
         headers,
         thermal_config.base_motion.run_classifier,
         preview_type,
+        parsing_file_only=True,
     )
     postprocess_process = None
     if postprocess:
         logging.info("Running post processing")
-        import multiprocessing
+        from .extraservices import fork_context
 
         # set once the file is parsed so postprocess exits after processing it
         # TODO race: postprocess starts watching only after its slow imports, so a short
         # file can be written before then, and only_new_files skips the startup scan,
         # so it exits without processing it. Could rescan for files newer than now on exit_event
-        exit_event = multiprocessing.Event()
+        exit_event = fork_context.Event()
         postprocess_process = run_postprocess(
             only_new_files=True, exit_event=exit_event
         )
@@ -538,7 +556,7 @@ def handle_connection(
         logging.error("Error handling connection", exc_info=True)
     finally:
         ready_to_record = False
-        if processor.is_alive:
+        if processor.is_alive():
             logging.info(
                 "Stopping processor because there was an issue in frame handling"
             )

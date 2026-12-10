@@ -1,5 +1,6 @@
 import socket
 
+from mediumpower.wakehold import release_wake_hold
 from piclassifier.headerinfo import HeaderInfo
 import os
 import time
@@ -105,6 +106,8 @@ def main(initial_config):
     # otherwise recordings are just written to disk
     frame_queue = None
     processor = None
+    if not initial_config.base_motion.run_classifier:
+        release_wake_hold("not classifying")
     if initial_config.base_motion.run_classifier:
         frame_queue = Queue()
 
@@ -155,7 +158,13 @@ def main(initial_config):
             if monitor_thread is None:
                 watch_config()
         finally:
-            # Clean up the connection
+            # Clean up the connection. shutdown first: forked children (postprocess, the classifier
+            # service) can hold a copy of the socket, and close only drops ours, so tc2-agent wouldn't
+            # see the disconnect
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except:
+                pass
             try:
                 connection.close()
             except:
@@ -866,6 +875,8 @@ def _predict_and_apply(
         logging.error("Could not predict", exc_info=True)
     finally:
         predicting_track_id = None
+        # whether it worked or not, there's nothing more to wait for
+        release_wake_hold("first prediction")
 
 
 classifier = None
@@ -1006,6 +1017,9 @@ def run_classifier(frame_queue, parse_send, classify):
 
                 if isinstance(message, str):
                     if message in [CLEAR_SIGNAL, ABORT_SIGNAL]:
+                        if predicting_track_id is None:
+                            # else the prediction running now releases it when it's done
+                            release_wake_hold("recording ended without a prediction")
                         rec_sent = False
                         logging.info(
                             "PiClassifier received clear signal will start a new clip"
@@ -1151,6 +1165,7 @@ def run_classifier(frame_queue, parse_send, classify):
             kill_process_with_timeout(classifier_process)
         return
     finally:
+        release_wake_hold("classifier stopped")
         if dbus_service:
             dbus_service.quit()
 
