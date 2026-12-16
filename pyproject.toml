@@ -46,6 +46,9 @@ dependencies = [
   "numpy",
 ]
 
+[project.optional-dependencies]
+onnx = ["onnxruntime"]
+
 [project.scripts]
 pi_classify = "piclassifier:pi_classify"
 serve_model = "piclassifier:serve_model"
