@@ -632,7 +632,14 @@ class TVACOnnxInterpreter(Interpreter):
         return folded[:, keep].astype(np.float32)
 
     def _score_clip(self, clip) -> dict:
-        frames = clip.frame_buffer.frames if clip.frame_buffer else []
+        fb = clip.frame_buffer
+        frames = list(fb.frames) if (fb is not None and fb.frames) else []
+        if not frames and fb is not None and getattr(fb, "cache", None) is not None:
+            n_cached = max(
+                int(getattr(clip, "current_frame", -1)) + 1,
+                int(getattr(fb, "current_frame_i", 0)),
+            )
+            frames = [f for i in range(n_cached) if (f := fb.get_frame(i)) is not None]
         if not frames or not clip.tracks:
             return {}
         thermals = np.stack([np.asarray(f.thermal) for f in frames], axis=0)
