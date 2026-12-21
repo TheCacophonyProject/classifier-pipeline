@@ -15,5 +15,7 @@ def snapshot_signal_status(signal):
     """The status carried by a snapshot signal, or None."""
     _, _, status = signal.partition(SNAPSHOT_STATUS_SEP)
     return status or None
+
+
 PARSING_FILE = "file"
 PARSED = "parsed"
