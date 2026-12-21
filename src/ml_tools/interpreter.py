@@ -961,6 +961,12 @@ def get_interpreter_from_path(model_file, run_over_network=False, load_model=Tru
         from ml_tools.forestmodel import ForestModel
 
         classifier = ForestModel(model_file)
+    elif model_file.suffix == ".onnx":
+        from ml_tools.tvac_onnx import TVACOnnxInterpreter
+
+        classifier = TVACOnnxInterpreter(
+            model_file, run_over_network=run_over_network, load_model=load_model
+        )
     return classifier
 
 
@@ -976,6 +982,10 @@ def guess_type(model_file):
         from ml_tools.forestmodel import ForestModel
 
         return ForestModel.TYPE
+    elif model_file.suffix == ".onnx":
+        from ml_tools.tvac_onnx import TVACOnnxInterpreter
+
+        return TVACOnnxInterpreter.TYPE
 
 
 def get_interpreter(model, run_over_network=False, load_model=True, seed=None):
@@ -997,6 +1007,12 @@ def get_interpreter(model, run_over_network=False, load_model=True, seed=None):
         from ml_tools.forestmodel import ForestModel
 
         classifier = ForestModel(model.model_file, load_model=load_model)
+    elif model.type == "TVACOnnx":
+        from ml_tools.tvac_onnx import TVACOnnxInterpreter
+
+        classifier = TVACOnnxInterpreter(
+            model.model_file, run_over_network=run_over_network, load_model=load_model
+        )
     else:
         from ml_tools.kerasmodel import KerasModel
 
