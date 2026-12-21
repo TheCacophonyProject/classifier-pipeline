@@ -19,7 +19,14 @@ from .eventreporter import log_event
 from piclassifier.monitorconfig import monitor_file
 from pathlib import Path
 from piclassifier import utils
-from .signals import STOP_SIGNAL, SKIP_SIGNAL, SNAPSHOT_SIGNAL, PARSING_FILE, PARSED
+from .signals import (
+    STOP_SIGNAL,
+    SKIP_SIGNAL,
+    SNAPSHOT_SIGNAL,
+    PARSING_FILE,
+    PARSED,
+    snapshot_signal,
+)
 from multiprocessing import Queue, Process
 from .extraservices import (
     run_classifier,
@@ -380,6 +387,21 @@ def next_snapshot(window, prev_window_type=None):
         return (window.next_start(), WindowStatus.before)
 
 
+def snapshot_status(snapshot):
+    """The status to give a window snapshot recording: "startup" for the one taken just
+    before the window starts, "shutdown" for the one just before it ends. None if
+    there's no window to start or end, or no snapshot (yet)."""
+    from config.timewindow import WindowStatus
+
+    if snapshot is None:
+        return None
+    if snapshot[1] == WindowStatus.before:
+        return "startup"
+    if snapshot[1] == WindowStatus.inside:
+        return "shutdown"
+    return None
+
+
 def take_snapshots(window, process_queue, output_dir):
     if window.non_stop:
         window.start.dt = datetime.now()
@@ -398,7 +420,7 @@ def take_snapshots(window, process_queue, output_dir):
         while not ready_to_record:
             time.sleep(10)
         logging.info("Sending snapshot signal")
-        process_queue.put(SNAPSHOT_SIGNAL)
+        process_queue.put(snapshot_signal(snapshot_status(next_snap)))
         next_snap = next_snapshot(window, next_snap[1])
 
 

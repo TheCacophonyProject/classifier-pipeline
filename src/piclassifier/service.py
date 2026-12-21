@@ -163,7 +163,7 @@ class Service(dbus.service.Object):
         logging.info("Take test recording")
         result = False
         try:
-            result = self.take_snapshot()
+            result = self.take_snapshot(status="test")
         except:
             logging.error("Error taking test recording", exc_info=True)
 

@@ -18,7 +18,14 @@ from piclassifier.attiny import clear_stale_recording_state, set_recording_state
 from pathlib import Path
 from functools import partial
 from piclassifier import utils
-from .signals import PARSING_FILE, PARSED, SNAPSHOT_SIGNAL, STOP_SIGNAL, SKIP_SIGNAL
+from .signals import (
+    PARSING_FILE,
+    PARSED,
+    SNAPSHOT_SIGNAL,
+    STOP_SIGNAL,
+    SKIP_SIGNAL,
+    snapshot_signal_status,
+)
 import time
 
 track_extractor = None
@@ -62,8 +69,8 @@ def run_classifier(
                     return
                 if item == SKIP_SIGNAL:
                     pi_classifier.skip_frame()
-                elif item == SNAPSHOT_SIGNAL:
-                    pi_classifier.take_snapshot()
+                elif item.startswith(SNAPSHOT_SIGNAL):
+                    pi_classifier.take_snapshot(status=snapshot_signal_status(item))
             elif isinstance(item, HeaderInfo):
                 pi_classifier.update_headers(item)
             else:
@@ -138,6 +145,8 @@ class PiClassifier(Processor):
         self.recorder = None
         self.snapshot_recorder = None
         self.snapshot_pending = False
+        # The status ("startup", "shutdown", "test") of the pending snapshot, if any.
+        self.snapshot_pending_status = None
         self.processing_frame = False
         self._output_dir = thermal_config.recorder.output_dir
         self.classifier_initialised = False
@@ -1019,6 +1028,7 @@ class PiClassifier(Processor):
         if self.snapshot_recorder:
             if self.snapshot_recorder.recording:
                 self.snapshot_pending = True
+                self.snapshot_pending_status = self.snapshot_recorder.status
             self.snapshot_recorder.force_stop()
         if self.constant_recorder is not None:
             self.constant_recorder.force_stop()
@@ -1033,12 +1043,19 @@ class PiClassifier(Processor):
         # May want to update tracks so they know they have missed a frame and  the kalman filter can work
         pass
 
-    def take_snapshot(self):
+    def take_snapshot(self, status=None):
+        """Take a short snapshot recording.
+
+        status is written to the CPTV header's motion config: "startup" or
+        "shutdown" for the window snapshots, "test" for a requested test recording.
+        """
         if self.snapshot_recorder is None:
             logging.info("Snapshot recorder not ready, snapshot pending")
             self.snapshot_pending = True
+            self.snapshot_pending_status = status
             return False
         self.snapshot_pending = False
+        self.snapshot_pending_status = None
         started = self.snapshot_recorder.start_recording(
             None,
             [],
@@ -1046,6 +1063,7 @@ class PiClassifier(Processor):
             time.time(),
             None,
             test=self.parsing_file,
+            status=status,
         )
         if not started:
             logging.info("Already taking snapshot recording")
@@ -1076,7 +1094,7 @@ class PiClassifier(Processor):
             and self.snapshot_recorder is not None
             and not self.snapshot_recorder.recording
         ):
-            self.take_snapshot()
+            self.take_snapshot(status=self.snapshot_pending_status)
         if self.snapshot_recorder.recording:
             self.snapshot_recorder.process_frame(False, lepton_frame, received_at)
         if self.constant_recorder is not None and self.motion_detector.can_record():

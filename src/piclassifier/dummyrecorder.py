@@ -46,6 +46,7 @@ class DummyRecorder(Recorder):
         frame_time,
         motion_config,
         test=False,
+        status=None,
     ):
         if self.recording:
             return False

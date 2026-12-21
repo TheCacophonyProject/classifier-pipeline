@@ -48,6 +48,7 @@ class CPTVRecorder(Recorder):
                 datetime.fromtimestamp(frame_time),
                 background_frame,
                 preview_frames,
+                self.status,
             ),
         )
         self.rec_p.start()
@@ -55,6 +56,22 @@ class CPTVRecorder(Recorder):
 
     def final_name(self):
         return self.output_dir / self.filename.with_suffix(self.file_extention).name
+
+
+def motion_config_header(motion_config, temp_thresh, status=None):
+    """The motion config field of the CPTV header, as bytes (or None for no field).
+
+    Startup, shutdown and test recordings have `status: <status>` first, as tc2-firmware
+    writes it, so the API can mark the recording with it. It comes first so that the
+    truncation can't cut it off.
+    """
+    text = ""
+    if status:
+        text += f"status: {status}\n"
+    if motion_config is not None:
+        motion_config.temp_thresh = temp_thresh
+        text += yaml.dump(motion_config.as_dict())
+    return text.encode()[:255] if text else None
 
 
 def record(
@@ -69,6 +86,7 @@ def record(
     rec_dt,
     background_frame=None,
     init_frames=None,
+    status=None,
     name="CPTVRecorder",
 ):
     init_logging()
@@ -87,9 +105,9 @@ def record(
         writer.latitude = location_config.latitude
         writer.longitude = location_config.longitude
         writer.preview_secs = preview_secs
-        if motion_config is not None:
-            motion_config.temp_thresh = temp_thresh
-            writer.motion_config = yaml.dump(motion_config.as_dict()).encode()[:255]
+        motion_config_bytes = motion_config_header(motion_config, temp_thresh, status)
+        if motion_config_bytes is not None:
+            writer.motion_config = motion_config_bytes
         if headers.model:
             writer.model = headers.model.encode()
         if headers.brand:
