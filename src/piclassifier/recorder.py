@@ -26,6 +26,8 @@ class Recorder(ABC):
         self.file_extention = file_extention
         self.name = name
         self.constant_recorder = constant_recorder
+        # Status of the current recording: "startup", "shutdown" or "test", else None.
+        self.status = None
         self.location_config = thermal_config.location
         self.device_config = thermal_config.device
         self.output_dir = Path(thermal_config.recorder.output_dir)
@@ -166,6 +168,7 @@ class Recorder(ABC):
         frame_time,
         motion_config,
         test=False,
+        status=None,
     ):
         if self.constant_recorder:
             self.delete_excess()
@@ -176,6 +179,7 @@ class Recorder(ABC):
             return False
 
         self.frames = 0
+        self.status = status
 
         self.filename = self.new_temp_name(frame_time, test=test)
         started = self.new_recording(
