@@ -1069,29 +1069,46 @@ def get_frame_mask(indices):
 
 
 label_paths_dl = "https://raw.githubusercontent.com/TheCacophonyProject/cacophony-web/main/api/classifications/label_paths.json"
+LABEL_PATHS_FILE = "label_paths.json"
+# Shipped with the package (see force-include in pyproject.toml); in a source checkout it is
+# src/label_paths.json. Both are next to the ml_tools package.
+BUNDLED_LABEL_PATHS = Path(__file__).resolve().parent.parent / LABEL_PATHS_FILE
 
 
 def dl_mappings():
     import requests
 
     logging.info("Downloading mappings file from %s ", label_paths_dl)
-    response = requests.get(label_paths_dl)
+    response = requests.get(label_paths_dl, timeout=10)
     response.raise_for_status()
 
     mapping_content = response.content.decode()
-    with open("label_paths.json", "w") as f:
-        f.write(mapping_content)
+    try:
+        with open(LABEL_PATHS_FILE, "w") as f:
+            f.write(mapping_content)
+    except OSError:
+        logging.warning("Could not save %s", LABEL_PATHS_FILE, exc_info=True)
     return mapping_content
 
 
 def get_mappings():
-    labels_path = Path("label_paths.json")
-    if not labels_path.exists():
-        print("Doesnt exist so dling")
-        label_paths = json.loads(dl_mappings())
-    with open("label_paths.json", "r") as f:
-        label_paths = json.load(f)
-    return label_paths
+    """Label -> taxonomy path, e.g. "possum": "all.mammal.possum".
+
+    Tries to download the latest, as the taxonomy can change. If that fails (a device in
+    the field may have no network), uses the copy saved in the working directory by an
+    earlier download, or else the one shipped with the package.
+    """
+    try:
+        return json.loads(dl_mappings())
+    except Exception:
+        logging.warning(
+            "Could not download label_paths.json, using a local copy", exc_info=True
+        )
+    for labels_path in (Path(LABEL_PATHS_FILE), BUNDLED_LABEL_PATHS):
+        if labels_path.exists():
+            with open(labels_path, "r") as f:
+                return json.load(f)
+    raise FileNotFoundError(f"No {LABEL_PATHS_FILE} downloaded or bundled")
 
 
 # from tensorflow examples
